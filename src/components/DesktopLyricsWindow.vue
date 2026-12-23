@@ -101,7 +101,7 @@ function control(action: DeskControl) {
   void emit('lyrics:control', action)
 }
 
-/** 跳转主窗口设置页「歌词」分区（桌面歌词各项设置所在），顺带前置主窗口 */
+/** 打开主窗口的「桌面歌词设置」弹窗（不跳转设置页），顺带前置主窗口 */
 function openLyricsSettings() {
   void emit('app:open-settings', 'lyrics')
   void api.showMainWindow().catch(() => {})
@@ -416,7 +416,7 @@ const innerStyle = (i: number) => {
         译
       </button>
       <span class="dl-divider"></span>
-      <!-- 桌面歌词设置：跳转主窗口设置页「歌词」分区并前置主窗口 -->
+      <!-- 桌面歌词设置：前置主窗口并弹出桌面歌词设置弹窗（不跳转设置页） -->
       <button class="dl-btn" v-tooltip="$t('settings.gotoLyrics')" @click="openLyricsSettings">
         <Settings class="h-4 w-4" />
       </button>

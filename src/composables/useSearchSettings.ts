@@ -1,3 +1,5 @@
+import { ref } from 'vue'
+
 export interface SearchSettings {
   /** 搜索范围：title/artist/album/lyrics/filename */
   fields: string[]
@@ -30,4 +32,17 @@ export function getSearchSettings(): SearchSettings {
 
 export function setSearchSettings(s: SearchSettings) {
   localStorage.setItem(KEY, JSON.stringify(s))
+}
+
+/** 模块级响应式状态：设置页与搜索设置弹窗可能同时挂载，共享同一份，改一处两端即时同步 */
+const shared = ref<SearchSettings>(getSearchSettings())
+
+export function useSearchSettings() {
+  return shared
+}
+
+/** 局部合并写入：更新共享状态并落盘（每次变更即时生效，无 toast 打扰） */
+export function updateSearchSettings(patch: Partial<SearchSettings>) {
+  shared.value = { ...shared.value, ...patch }
+  setSearchSettings(shared.value)
 }

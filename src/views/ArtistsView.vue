@@ -5,6 +5,7 @@ import { MicrophoneIcon as Mic } from '@solar-icons/vue/linear/microphone'
 import EmptyState from '@/components/EmptyState.vue'
 import { useLibraryStore } from '@/stores/library'
 import { useNav } from '@/composables/useNav'
+import { useRouteScroll } from '@/composables/useRouteScroll'
 import { useStagger } from '@/composables/useStagger'
 import { api } from '@/api/commands'
 import type { ArtistItem } from '@/types'
@@ -25,6 +26,7 @@ const totalLabel = computed(() => t('common.artistsCount', { count: total.value.
 const songCount = (n: number) => t('common.songsCount', { count: n })
 
 const root = ref<HTMLElement | null>(null)
+useRouteScroll(root)
 useStagger(root, computed(() => artists.value.length > 0 || !loading.value))
 
 async function load() {

@@ -55,13 +55,40 @@ export const useLibraryStore = defineStore('library', () => {
 
   /** 当前列表请求序号：慢回包直接丢弃，防止旧查询结果覆盖新查询 */
   let trackReq = 0
-  async function loadTracks(append = false) {
+  /** 语义查询标识（不含 page）：用于识别「同一查询」不重复加载，保留已翻页数据 */
+  const trackQueryKey = (q: { view: string; refId?: number; search?: string; sort: string }) =>
+    JSON.stringify([q.view, q.refId ?? null, q.search ?? '', q.sort])
+  /** 最近一次成功加载（首屏/刷新）对应的查询标识；null = 还没加载过 */
+  let loadedTrackKey: string | null = null
+  /**
+   * 曲目列表查询快照（按语义查询 key，最多 6 个）：切换视图（全部歌曲 ↔ 专辑详情等）时
+   * 把当前已加载的多页列表存下来；返回同一路由时直接还原，不重查第一页——
+   * 否则列表被截短到 200 首，浏览器会把 scrollTop 钳到第一页底部（返回位置不对）。
+   * 外部刷新（扫描完成、移除歌曲、排序重载等）会清空缓存，确保数据不过期。
+   */
+  const trackCache = new Map<string, { items: Track[]; total: number; page: number }>()
+  const TRACK_CACHE_MAX = 6
+  function cacheCurrentQuery() {
+    const key = trackQueryKey(query.value)
+    if (!loadedTrackKey || key !== loadedTrackKey) return
+    trackCache.delete(key) // LRU：重新插入排到末尾
+    trackCache.set(key, { items: trackPage.value.items, total: trackPage.value.total, page: query.value.page })
+    while (trackCache.size > TRACK_CACHE_MAX) {
+      const oldest = trackCache.keys().next().value
+      if (oldest === undefined) break
+      trackCache.delete(oldest)
+    }
+  }
+  async function loadTracks(append = false, keepCache = false) {
+    // 外部整表刷新（扫描/移除/设置变更）后旧查询快照不再可信，清掉
+    if (!append && !keepCache) trackCache.clear()
     const my = ++trackReq
     // 非追加（整表刷新）一律回到第一页：扫描/改来源后会直接调用本方法，
     // 而页码可能还停在上次 loadMore 翻到的页，只加载那一页会让列表缺一大截
     if (!append) query.value.page = 0
     // append 翻页把页号带进请求：期间若 setQuery 重置了 page，旧页回包不再拼接到新查询下
     const reqPage = query.value.page
+    const reqKey = trackQueryKey(query.value)
     loading.value = true
     try {
       const page = await api.queryTracks({ ...query.value })
@@ -73,6 +100,7 @@ export const useLibraryStore = defineStore('library', () => {
         }
       } else {
         trackPage.value = page
+        loadedTrackKey = reqKey
       }
     } catch (e) {
       // 查询失败（DB 锁/损坏等）：保留旧列表，明确提示而不是静默吞掉产生 unhandled rejection
@@ -83,13 +111,40 @@ export const useLibraryStore = defineStore('library', () => {
   }
 
   function setQuery(patch: Partial<TrackQuery>) {
-    query.value = {
+    const next: typeof query.value = {
       ...query.value,
       ...patch,
+      // 切到非专辑/艺人视图时清掉上一个视图残留的 refId，避免查询标识/过滤条件串味
+      refId:
+        patch.view && patch.view !== 'album' && patch.view !== 'artist'
+          ? undefined
+          : (patch.refId ?? query.value.refId),
       page: patch.page ?? 0,
       search: patch.search ?? (patch.view ? undefined : query.value.search),
     }
-    void loadTracks()
+    const curKey = trackQueryKey(query.value)
+    const nextKey = trackQueryKey(next)
+    if (nextKey === curKey) {
+      // 同一查询（如返回视图时 onMounted syncQuery 再次调用）：保留已加载的多页数据与滚动位置，
+      // 不重置回第一页——否则返回后列表被截短，浏览器会把 scrollTop 钳到第一页底部
+      if (loadedTrackKey === nextKey) return
+      query.value = next
+      void loadTracks(false, true)
+      return
+    }
+    // 切换查询：先把当前已加载页记入快照，随后切回时直接还原
+    cacheCurrentQuery()
+    const cached = trackCache.get(nextKey)
+    if (cached) {
+      trackReq++ // 取消在途请求：旧查询回包不得覆盖还原出的快照
+      loading.value = false
+      query.value = { ...next, page: cached.page }
+      trackPage.value = { total: cached.total, items: cached.items }
+      loadedTrackKey = nextKey
+      return
+    }
+    query.value = next
+    void loadTracks(false, true)
   }
 
   async function loadMore() {

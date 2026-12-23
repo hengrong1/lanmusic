@@ -38,11 +38,11 @@ function pickLocale(next: 'zh' | 'en') {
   setLocale(next)
 }
 
-/** 应用外观预设：主题模式 + 主题色（null = 默认紫）+ 频谱一次性设定 */
+/** 应用外观预设：主题模式 + 主题色（null = 默认蓝）+ 频谱一次性设定 */
 function applyPreset(key: 'classic' | 'light' | 'deep') {
   preset.value = key
   if (key === 'classic') {
-    setTheme('system') // 经典紫默认跟随系统亮暗（用户要求：主题默认跟随系统）
+    setTheme('system') // 经典蓝默认跟随系统亮暗（用户要求：主题默认跟随系统）
     setThemeColor(null)
     spectrumMode.value = 'particles'
   } else if (key === 'light') {
@@ -150,7 +150,7 @@ function prev() {
           <div class="mt-5 space-y-2">
             <button
               v-for="opt in [
-                { key: 'classic' as const, name: t('ob.preset.classic'), desc: t('ob.preset.classicDesc'), color: '#8b5cf6', dark: true },
+                { key: 'classic' as const, name: t('ob.preset.classic'), desc: t('ob.preset.classicDesc'), color: '#1677ff', dark: true },
                 { key: 'light' as const, name: t('ob.preset.light'), desc: t('ob.preset.lightDesc'), color: '#3b82f6', dark: false },
                 { key: 'deep' as const, name: t('ob.preset.deep'), desc: t('ob.preset.deepDesc'), color: '#06b6d4', dark: true },
               ]"

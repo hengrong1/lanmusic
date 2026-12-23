@@ -4,7 +4,7 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 :root {
-  --accent: #8b5cf6;
+  --accent: #1677ff;
   /* 主卡片表面色：侧栏 / 内容卡片 / 播放条共用。设置自定义背景图后（App.vue 给 html 挂
      has-bg）转半透明毛玻璃，透出底图；未设置时保持实色不变 */
   --app-surface: #ffffff;

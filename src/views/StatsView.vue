@@ -4,7 +4,8 @@ import { useI18n } from 'vue-i18n'
 import { HeadphonesRoundIcon as HeadphonesBold } from '@solar-icons/vue/bold/headphones-round'
 import { DatabaseIcon as Database } from '@solar-icons/vue/linear/database'
 import { StethoscopeIcon as Stethoscope } from '@solar-icons/vue/linear/stethoscope'
-import { useStatsEntry } from '@/composables/useStatsEntry'
+import { useStatsEntry, useStatsTab } from '@/composables/useStatsEntry'
+import { useRouteScroll } from '@/composables/useRouteScroll'
 import { useStagger } from '@/composables/useStagger'
 import ListenPane from '@/components/stats/ListenPane.vue'
 import HealthPane from '@/components/stats/HealthPane.vue'
@@ -14,9 +15,12 @@ import { BaseTabs } from '@/components/ui'
 const { t } = useI18n()
 const { statsEnabled } = useStatsEntry()
 const root = ref<HTMLElement | null>(null)
+/** 内容区独立滚动容器：返回本页时恢复滚动位置 */
+const contentEl = ref<HTMLElement | null>(null)
+useRouteScroll(contentEl)
 useStagger(root, computed(() => statsEnabled.value))
 
-const tab = ref<'listen' | 'health' | 'diag'>('listen')
+const tab = useStatsTab()
 </script>
 
 <template>
@@ -43,7 +47,7 @@ const tab = ref<'listen' | 'health' | 'diag'>('listen')
       </div>
 
       <!-- 滚动发生在内容区；pb-10 保证滚到页尾不贴边 -->
-      <div class="min-h-0 flex-1 overflow-y-auto pt-5 pb-10">
+      <div ref="contentEl" class="min-h-0 flex-1 overflow-y-auto pt-5 pb-10">
         <ListenPane v-if="tab === 'listen'" />
         <HealthPane v-else-if="tab === 'health'" />
         <DiagnosticsPane v-else-if="tab === 'diag'" />

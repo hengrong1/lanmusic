@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { ArrowDownIcon as ArrowDown } from '@solar-icons/vue/linear/arrow-down'
 import { ArrowUpIcon as ArrowUp } from '@solar-icons/vue/linear/arrow-up'
 import { AltArrowUpIcon as BackToTopIcon } from '@solar-icons/vue/linear/alt-arrow-up'
@@ -62,6 +62,7 @@ const vlist = ref<{
   scrollToTop: () => void
   scrollToIndex: (i: number, align?: 'top' | 'center', behavior?: ScrollBehavior) => void
   isIndexVisible: (i: number) => boolean
+  cancelRestore?: () => void
 } | null>(null)
 const sortCols = computed(
   () =>
@@ -127,9 +128,14 @@ let pendingId: number | null | undefined = null
 watch(
   () => player.current?.id,
   (id) => {
+    // 启动恢复播放队列时 current 异步落位不算切歌：不自动定位到播放行
+    // （否则一开应用/从别的画面切回列表就被拽到播放行；sync 刷写才能在 restore
+    // 置位 current 的同一刻读到 restoring=true）
+    if (player.restoring) return
     pendingId = id
     void followPlaying()
   },
+  { flush: 'sync' },
 )
 async function followPlaying() {
   if (!props.followPlaying || following) return
@@ -153,6 +159,58 @@ async function followPlaying() {
     following = false
   }
 }
+
+// ---- 进入列表时定位正在播放歌曲行 ----
+// 从别的画面切回列表：有当前播放曲目就把它滚到中间，优先于「恢复离开时的滚动位置」
+// （定位成功后取消容器恢复）。列表数据可能异步到达，等数据就绪再判断；分页列表
+// （全部歌曲/喜欢/最近）里播放行还没加载进来时翻页找到它（与「定位正在播放」按钮同款）。
+// 搜索/专辑/艺人列表只查已加载数据，找不到就保持离开时的位置，不翻页把列表拉长。
+let enterLocated = false
+let enterLocating = false
+async function locatePlayingOnEnter() {
+  if (enterLocated || enterLocating) return
+  const cur = player.current
+  if (!cur || player.restoring) {
+    // 进入时没有播放曲目（或还在启动恢复队列）：本次进入不再做自动定位，
+    // 之后用户在本页切歌由 followPlaying 负责跟随
+    enterLocated = true
+    return
+  }
+  enterLocating = true
+  try {
+    await nextTick()
+    if (enterLocated || !vlist.value) return
+    if (nav.current.value.view === 'tracks' && library.loading) return // 等查询回包后再判断
+    let idx = props.tracks.findIndex((t) => t.id === cur.id)
+    if (idx < 0) {
+      if (props.tracks.length === 0) return // 数据还没到：等 tracks 变化再重试
+      if (!props.paginateMissing) {
+        enterLocated = true // 全量列表里没有这首歌：不做定位，保留滚动位置恢复
+        return
+      }
+      const r = nav.current.value
+      if (r.search || r.albumId || r.artistId) {
+        enterLocated = true // 搜索结果/专辑/艺人列表：不翻页找，避免拉长列表
+        return
+      }
+      idx = await library.indexOfTrack(cur.id)
+      if (player.current?.id !== cur.id) return // 翻页期间切了歌：交给 followPlaying
+      await nextTick()
+    }
+    if (idx >= 0) {
+      vlist.value?.cancelRestore?.()
+      vlist.value?.scrollToIndex(idx, 'center', 'auto')
+    }
+    enterLocated = true
+  } finally {
+    enterLocating = false
+  }
+}
+watch(
+  [() => props.tracks, vlist, () => library.loading, () => nav.current.value],
+  () => void locatePlayingOnEnter(),
+  { immediate: true, flush: 'post' },
+)
 
 function scrollToTop() {
   vlist.value?.scrollToTop()
@@ -433,6 +491,7 @@ function onDragEnd() {
         :item-key="(t: Track) => t.id"
         :pad-top="8"
         :pad-bottom="14"
+        restore-scroll
         @near-end="emit('nearEnd')"
         @scroll="onScroll"
       >

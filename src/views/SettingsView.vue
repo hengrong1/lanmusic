@@ -31,7 +31,6 @@ import { useThemeColor } from '@/composables/useThemeColor'
 import { toast } from '@/composables/useToast'
 import { confirmDialog } from '@/composables/useConfirm'
 import { useStagger } from '@/composables/useStagger'
-import { useDesktopLyrics } from '@/composables/useDesktopLyrics'
 import { getAppFont, setAppFont } from '@/composables/useAppFont'
 import { dialogBlur, dialogDraggable, type DialogBlur } from '@/composables/useDialogPrefs'
 import { isFocusModeEnabled, setFocusModeEnabled } from '@/composables/useFocusMode'
@@ -40,7 +39,10 @@ import { getPreventSleep, setPreventSleepSetting } from '@/composables/usePowerG
 import { useUpdater } from '@/composables/useUpdater'
 import { useStatsEntry } from '@/composables/useStatsEntry'
 import { useNav } from '@/composables/useNav'
+import { useRouteScroll } from '@/composables/useRouteScroll'
 import AudioEffectsPanel from '@/components/AudioEffectsPanel.vue'
+import SearchSettingsPanel from '@/components/SearchSettingsPanel.vue'
+import LyricsSettingsPanel from '@/components/LyricsSettingsPanel.vue'
 import MergedArtistsDialog from '@/components/MergedArtistsDialog.vue'
 import {
   SHORTCUT_DEFS,
@@ -58,31 +60,25 @@ import {
 } from '@/composables/useShortcuts'
 import { usePlayerStore } from '@/stores/player'
 import { api } from '@/api/commands'
-import { getSearchSettings, setSearchSettings, type SearchSettings } from '@/composables/useSearchSettings'
 import type { ArtistAlias, ArtistNormalizeChange, ArtistSplitChange, RemovedTrack, SettingsSectionId, Source } from '@/types'
 import { setLocale } from '@/i18n'
 import { useI18n } from 'vue-i18n'
 import {
   BaseButton,
   BaseButtonGroup,
-  BaseCheckbox,
-  BaseColorPicker,
   BaseInput,
   BaseModal,
   BaseSwitch,
   BaseSelect,
-  BaseSlider,
   BaseTagInput,
 } from '@/components/ui'
 import type { ButtonGroupItem, SelectOption } from '@/components/ui'
 import { errorText } from '@/i18n/error'
-import { hexToRgba } from '@/utils/color'
 
 const library = useLibraryStore()
 const { mode, setTheme } = useTheme()
 // ---- 主题色：Ant Design 色板预设（覆盖 --color-violet-* 变量全局换肤，见 useThemeColor.ts） ----
 const { themeColor, presets, setThemeColor } = useThemeColor()
-const { enabled: dlEnabled, toggle: dlToggle, config: dlConfig } = useDesktopLyrics()
 const player = usePlayerStore()
 const { t, locale } = useI18n()
 
@@ -312,113 +308,6 @@ async function saveRecorded(kind: 'app' | 'global', action: string, value: strin
   }
 }
 
-// ---- 歌词来源优先级（设置 → 歌词）----
-// 值为逗号分隔的来源顺序，Rust 侧取歌词时按此顺序尝试（见 src-tauri/src/lyrics.rs lyric_priority）
-const LYRIC_PRIORITY_KEY = 'lm.lyricPriority'
-const LYRIC_PRIORITY_PARTS = ['qrc', 'lrc', 'embedded'] as const
-const LYRIC_SRC_LABEL_KEYS = {
-  qrc: 'settings.lyricSrcQrc',
-  lrc: 'settings.lyricSrcLrc',
-  embedded: 'settings.lyricSrcEmbedded',
-} as const
-type LyricSrcPart = (typeof LYRIC_PRIORITY_PARTS)[number]
-
-/** 解析并修补顺序：非法项忽略、重复去重、缺失层级按默认顺序补齐（三种来源都保留） */
-function normalizeLyricPriority(v: string | null | undefined): string {
-  const out: LyricSrcPart[] = []
-  for (const part of (v ?? '').split(',')) {
-    const p = part.trim() as LyricSrcPart
-    if ((LYRIC_PRIORITY_PARTS as readonly string[]).includes(p) && !out.includes(p)) {
-      out.push(p)
-    }
-  }
-  for (const p of LYRIC_PRIORITY_PARTS) {
-    if (!out.includes(p)) out.push(p)
-  }
-  return out.join(',')
-}
-
-/** N 个来源的全排列 → 6 个预设顺序选项（标签形如「外挂 QRC → 外挂 LRC → 内嵌歌词」） */
-function permutations<T>(items: T[]): T[][] {
-  if (items.length <= 1) return [items]
-  return items.flatMap((item, i) =>
-    permutations(items.filter((_, j) => j !== i)).map((rest) => [item, ...rest]),
-  )
-}
-const lyricPriority = ref(normalizeLyricPriority(localStorage.getItem(LYRIC_PRIORITY_KEY)))
-let lyricPriorityTouched = false
-const lyricPriorityOptions = computed<SelectOption[]>(() =>
-  permutations([...LYRIC_PRIORITY_PARTS]).map((order) => ({
-    value: order.join(','),
-    label: order.map((s) => t(LYRIC_SRC_LABEL_KEYS[s])).join(' → '),
-  })),
-)
-function onLyricPriorityChange(val: string | number) {
-  const v = normalizeLyricPriority(String(val))
-  lyricPriorityTouched = true // 用户已手动操作：启动期的 SQLite 回读不得再回滚此值
-  lyricPriority.value = v
-  localStorage.setItem(LYRIC_PRIORITY_KEY, v)
-  // 同步到 SQLite，供 Rust 侧取歌词时读取；当前曲目歌词按新优先级立即重载
-  api.setSetting(LYRIC_PRIORITY_KEY, v).catch(() => {})
-  player.reloadLyrics()
-  toast(t('settings.lyricPrioritySaved'))
-}
-onMounted(() => {
-  api
-    .getSetting(LYRIC_PRIORITY_KEY)
-    .then((v) => {
-      if (lyricPriorityTouched || !v) return
-      const n = normalizeLyricPriority(v)
-      lyricPriority.value = n
-      localStorage.setItem(LYRIC_PRIORITY_KEY, n)
-    })
-    .catch(() => {})
-})
-
-// ---- 搜索设置 ----
-const searchSettings = ref<SearchSettings>(getSearchSettings())
-const searchFieldOptions = computed(() => [
-  { value: 'title', label: t('settings.fieldTitle') },
-  { value: 'artist', label: t('settings.fieldArtist') },
-  { value: 'album', label: t('settings.fieldAlbum') },
-  { value: 'lyrics', label: t('settings.fieldLyrics') },
-  { value: 'filename', label: t('settings.fieldFilename') },
-])
-const searchSortItems = computed<ButtonGroupItem[]>(() => [
-  { value: 'relevance', label: t('settings.sortRelevance') },
-  { value: 'added', label: t('settings.sortAdded') },
-  { value: 'plays', label: t('settings.sortPlays') },
-])
-function onSearchSortChange(val: string) {
-  searchSettings.value = { ...searchSettings.value, sort: val as SearchSettings['sort'] }
-  saveSearchSettings()
-}
-/** 保存到 localStorage（每次变更即时生效，无 toast 打扰） */
-function saveSearchSettings() {
-  setSearchSettings(searchSettings.value)
-}
-/** 勾选/取消某个搜索字段；至少保留一项，其余变更即时保存 */
-function toggleSearchField(v: string, checked: boolean) {
-  const fields = searchSettings.value.fields
-  if (checked && !fields.includes(v)) {
-    searchSettings.value = { ...searchSettings.value, fields: [...fields, v] }
-  } else if (!checked && fields.includes(v)) {
-    if (fields.length === 1) return
-    searchSettings.value = { ...searchSettings.value, fields: fields.filter((x) => x !== v) }
-  } else {
-    return
-  }
-  saveSearchSettings()
-}
-function togglePinyin(val: boolean) {
-  searchSettings.value = { ...searchSettings.value, pinyin: val }
-  saveSearchSettings()
-}
-function onDebounceChange(val: string | number) {
-  searchSettings.value = { ...searchSettings.value, debounceMs: Number(val) }
-  saveSearchSettings()
-}
-
 // ---- 曲库：多艺人分隔符 ----
 /** 可选分隔符候选集（与 Rust 侧 SEPARATOR_CANDIDATES 对应；顺序即展示顺序） */
 const SEPARATOR_CANDIDATES = [';', '；', '、', '&', '，', ',', '/'] as const
@@ -550,63 +439,6 @@ async function onMergeArtist() {
     merging.value = false
   }
 }
-const DL_PLAY_PRESETS = ['#a78bfa', '#ffffff', '#22d3ee', '#4ade80', '#f472b6', '#fbbf24']
-const DL_PENDING_PRESETS = ['#22d3ee', '#f472b6', '#38bdf8', '#fbbf24', '#a78bfa', '#71717a', '#a1a1aa']
-
-/** 桌面歌词配色方案：每项一对明显不同的色值（播放行 / 未播放行），下拉点选即同时应用 */
-const DL_COLOR_SCHEMES: Record<string, { color: string; pendingColor: string }> = {
-  violet: { color: '#a78bfa', pendingColor: '#22d3ee' },
-  green: { color: '#4ade80', pendingColor: '#f472b6' },
-  pink: { color: '#f472b6', pendingColor: '#38bdf8' },
-  blue: { color: '#38bdf8', pendingColor: '#fbbf24' },
-  gray: { color: '#ffffff', pendingColor: '#71717a' },
-  yellow: { color: '#fbbf24', pendingColor: '#a78bfa' },
-}
-/** 当前配色命中的方案名；两色与所有方案都不匹配时为 custom（手动微调后自动回落） */
-const dlPreset = computed(() => {
-  const hit = Object.entries(DL_COLOR_SCHEMES).find(
-    ([, s]) =>
-      s.color.toLowerCase() === dlConfig.value.color.toLowerCase() &&
-      s.pendingColor.toLowerCase() === dlConfig.value.pendingColor.toLowerCase(),
-  )
-  return hit?.[0] ?? 'custom'
-})
-const dlPresetOptions = computed<SelectOption[]>(() => [
-  { value: 'custom', label: t('settings.dlPresetCustom') },
-  { value: 'violet', label: t('settings.dlPresetViolet') },
-  { value: 'green', label: t('settings.dlPresetGreen') },
-  { value: 'pink', label: t('settings.dlPresetPink') },
-  { value: 'blue', label: t('settings.dlPresetBlue') },
-  { value: 'gray', label: t('settings.dlPresetGray') },
-  { value: 'yellow', label: t('settings.dlPresetYellow') },
-])
-function onDlPresetChange(val: string | number) {
-  const scheme = DL_COLOR_SCHEMES[val as string]
-  if (!scheme) return
-  dlConfig.value.color = scheme.color
-  dlConfig.value.pendingColor = scheme.pendingColor
-}
-
-// ---- 桌面歌词：行数 / 对齐（分段控件，值为字符串，写入时转回）----
-const dlLineItems = computed<ButtonGroupItem[]>(() => [
-  { value: '1', label: t('settings.dlLinesSingle') },
-  { value: '2', label: t('settings.dlLinesDouble') },
-])
-const dlAlignItems = computed<ButtonGroupItem[]>(() => [
-  { value: 'left', label: t('settings.dlAlignLeft') },
-  { value: 'center', label: t('settings.dlAlignCenter') },
-  { value: 'right', label: t('settings.dlAlignRight') },
-  { value: 'split', label: t('settings.dlAlignSplit') },
-])
-function onDlLinesChange(val: string) {
-  dlConfig.value.lines = Number(val) === 1 ? 1 : 2
-  if (dlConfig.value.lines === 1 && dlConfig.value.align === 'split') dlConfig.value.align = 'center'
-}
-function onDlAlignChange(val: string) {
-  dlConfig.value.align = val as typeof dlConfig.value.align
-}
-const filteredDlAlignItems = computed(() => dlAlignItems.value.filter((o) => o.value !== 'split' || dlConfig.value.lines === 2))
-
 // ---- 全局字体（外观）----
 const appFont = ref(getAppFont())
 /** 系统已安装字体（Rust 侧读注册表；非 Windows / 读取失败为空，只显示默认项） */
@@ -626,47 +458,6 @@ const fontSelectOptions = computed<SelectOption[]>(() => [
   { value: '', label: t('settings.defaultFont') },
   ...systemFonts.value.map((f) => ({ value: `'${f}'`, label: f })),
 ])
-
-const debounceSelectOptions: SelectOption[] = [
-  { value: 150, label: '150ms' },
-  { value: 300, label: '300ms' },
-  { value: 500, label: '500ms' },
-  { value: 800, label: '800ms' },
-]
-
-/** 桌面歌词预览：与浮窗完全一致的样式计算（hexToRgba 实现在 utils/color.ts，与歌词浮窗共用） */
-const previewBoxStyle = computed(() => ({
-  background:
-    dlConfig.value.bgOpacity > 0 ? hexToRgba(dlConfig.value.bgColor, dlConfig.value.bgOpacity) : 'transparent',
-  boxShadow: dlConfig.value.bgOpacity > 0 ? 'none' : 'inset 0 0 0 1px rgba(0,0,0,0.08)',
-}))
-const previewShadow = computed(() => {
-  if (!dlConfig.value.outline) return 'none'
-  return `0 0 2px ${dlConfig.value.outlineColor}, 0 1px 2px ${dlConfig.value.outlineColor}`
-})
-const previewMainStyle = computed(() => ({
-  color: dlConfig.value.color,
-  fontSize: `${Math.min(dlConfig.value.fontSize, 28)}px`,
-  fontWeight: dlConfig.value.bold ? 700 : 500,
-  textShadow: previewShadow.value,
-  textAlign: dlConfig.value.align === 'split' ? 'left' : dlConfig.value.align,
-}))
-const previewPendingStyle = computed(() => ({
-  color: dlConfig.value.pendingColor,
-  fontSize: `${Math.min(dlConfig.value.fontSize, 28)}px`,
-  fontWeight: dlConfig.value.bold ? 700 : 500,
-  textShadow: previewShadow.value,
-  textAlign: dlConfig.value.align === 'split' ? 'right' : dlConfig.value.align,
-}))
-/** 预览译文行：与浮窗一致——独立第二行，字号与主行一致、不加粗、降不透明度 */
-const previewTransStyle = computed(() => ({
-  color: dlConfig.value.color,
-  fontSize: `${Math.min(dlConfig.value.fontSize, 28)}px`,
-  fontWeight: 500,
-  opacity: 0.72,
-  textShadow: previewShadow.value,
-  textAlign: dlConfig.value.align === 'split' ? 'right' : dlConfig.value.align,
-}))
 
 const root = ref<HTMLElement | null>(null)
 useStagger(root, ref(true))
@@ -706,12 +497,12 @@ function updateActiveFromScroll() {
   if (active.value !== current) active.value = current
 }
 
-// 刻意不做位置恢复：组件每次都是新建（App.vue 的视图带 :key），容器 scrollTop 天然为 0，
-// 挂载后只需同步一次高亮（首帧即 library）
+// 滚动位置：返回本页时恢复离开时的位置（与其它视图一致，见 useRouteScroll）；
+// 带 section 的跨页跳转仍按目标分区定位（此时没有返回恢复目标）
+useRouteScroll(contentEl)
 onMounted(() => {
   spyRaf = requestAnimationFrame(updateActiveFromScroll)
-  // 从别处跳转进来（搜索框齿轮 / 播放页均衡器钮 / 桌面歌词浮窗设置钮）：滚动到
-  // 目标分区，与点击顶部目录同链路（smooth + 高亮同步）；无 section 时保持顶部
+  // 从别处跳转进来（带 section）：滚动到目标分区，与点击顶部目录同链路（smooth + 高亮同步）
   const section = nav.current.value.section
   // 跨页跳转直接落位（instant）：smooth 缓动长距离太慢，按钮进设置的观感是「秒到」
   if (section) void nextTick(() => scrollToSection(section, false))
@@ -1560,15 +1351,6 @@ const showWebdavLimits = computed(() => showWebdav.value || library.sources.some
                       :aria-label="t(p.nameKey)"
                       @click="setThemeColor(p.key)"
                     ></button>
-                    <button
-                      class="flex h-5 w-5 cursor-pointer items-center justify-center rounded-full bg-gradient-to-br from-violet-400 to-violet-600 transition-transform hover:scale-110"
-                      :class="themeColor === null ? 'ring-2 ring-zinc-500 ring-offset-2 ring-offset-white dark:ring-zinc-300 dark:ring-offset-zinc-900' : ''"
-                      v-tooltip="t('settings.themeColorDefault')"
-                      :aria-label="t('settings.themeColorDefault')"
-                      @click="setThemeColor(null)"
-                    >
-                      <Check v-if="themeColor === null" class="h-3 w-3 text-white" />
-                    </button>
                   </div>
                 </div>
                 <!-- 全局字体：应用于整个软件（含桌面歌词），从系统读取；系统字体多，开启搜索过滤 -->
@@ -1739,71 +1521,7 @@ const showWebdavLimits = computed(() => showWebdav.value || library.sources.some
               <p class="mt-0.5 text-xs text-zinc-400">{{ t('settings.searchDesc') }}</p>
             </div>
           </header>
-          <div class="space-y-6">
-            <section>
-              <div class="space-y-4 rounded-2xl hover-accent-border border border-zinc-200 bg-white p-4 text-sm dark:border-zinc-800 dark:bg-zinc-900">
-                <!-- 搜索范围 -->
-                <div>
-                  <p class="mb-2 text-xs font-medium text-zinc-400">{{ t('settings.searchScope') }}</p>
-                  <div class="flex flex-wrap gap-x-5 gap-y-2">
-                    <BaseCheckbox
-                      v-for="opt in searchFieldOptions"
-                      :key="opt.value"
-                      :model-value="searchSettings.fields.includes(opt.value)"
-                      :label="opt.label"
-                      size="sm"
-                      :disabled="searchSettings.fields.length === 1 && searchSettings.fields.includes(opt.value)"
-                      @update:model-value="(v) => toggleSearchField(opt.value, v)"
-                    />
-                  </div>
-                  <p class="mt-1.5 text-xs leading-relaxed text-zinc-400">{{ t('settings.searchScopeHint') }}</p>
-                </div>
-
-                <!-- 拼音搜索 -->
-                <div class="border-t border-zinc-100 pt-4 dark:border-zinc-800">
-                  <div class="flex items-center justify-between gap-3">
-                    <span class="text-zinc-700 dark:text-zinc-200">{{ t('settings.pinyinSearch') }}</span>
-                    <BaseSwitch
-                      :model-value="searchSettings.pinyin"
-                      size="sm"
-                      v-tooltip="t('settings.pinyinTip')"
-                      @update:model-value="togglePinyin"
-                    />
-                  </div>
-                  <p class="mt-1.5 text-xs leading-relaxed text-zinc-400">{{ t('settings.pinyinDesc') }}</p>
-                </div>
-
-                <!-- 排序偏好 -->
-                <div class="border-t border-zinc-100 pt-4 dark:border-zinc-800">
-                  <div class="flex flex-wrap items-center justify-between gap-3">
-                    <span class="text-zinc-700 dark:text-zinc-200">{{ t('settings.sortPreference') }}</span>
-                    <BaseButtonGroup
-                      :model-value="searchSettings.sort"
-                      :items="searchSortItems"
-                      size="sm"
-                      @update:model-value="onSearchSortChange"
-                    />
-                  </div>
-                </div>
-
-                <!-- 输入防抖 -->
-                <div class="border-t border-zinc-100 pt-4 dark:border-zinc-800">
-                  <div class="flex items-center justify-between gap-3">
-                    <span class="text-zinc-700 dark:text-zinc-200">{{ t('settings.inputDebounce') }}</span>
-                    <div class="w-28">
-                      <BaseSelect
-                        :model-value="searchSettings.debounceMs"
-                        :options="debounceSelectOptions"
-                        size="sm"
-                        @update:model-value="onDebounceChange"
-                      />
-                    </div>
-                  </div>
-                  <p class="mt-1.5 text-xs leading-relaxed text-zinc-400">{{ t('settings.inputDebounceDesc') }}</p>
-                </div>
-              </div>
-            </section>
-          </div>
+          <SearchSettingsPanel />
         </section>
 
       <!-- ===== 歌词 ===== -->
@@ -1818,168 +1536,7 @@ const showWebdavLimits = computed(() => showWebdav.value || library.sources.some
               <p class="mt-0.5 text-xs text-zinc-400">{{ t('settings.lyricsDesc') }}</p>
             </div>
           </header>
-          <div class="space-y-6">
-            <section>
-              <div class="rounded-2xl shadow-sm hover-accent-border border border-zinc-200 bg-white p-4 text-sm dark:border-zinc-800 dark:bg-zinc-900">
-                <!-- 歌词来源优先级：并入桌面歌词卡顶部（同属「歌词」，减少零碎小卡） -->
-                <div class="flex items-center justify-between gap-3">
-                  <div class="min-w-0">
-                    <p class="text-zinc-700 dark:text-zinc-200">{{ t('settings.lyricPriority') }}</p>
-                    <p class="mt-0.5 text-xs text-zinc-400">{{ t('settings.lyricPriorityDesc') }}</p>
-                  </div>
-                  <div class="w-64 shrink-0">
-                    <BaseSelect
-                      :model-value="lyricPriority"
-                      :options="lyricPriorityOptions"
-                      size="sm"
-                      @update:model-value="onLyricPriorityChange"
-                    />
-                  </div>
-                </div>
-
-                <!-- 预览：与浮窗样式一致，随下方设置实时变化 -->
-                <div
-                  class="mt-4 flex min-h-[76px] flex-col justify-center gap-1 rounded-xl px-5 py-3"
-                  :style="previewBoxStyle"
-                >
-                  <p class="truncate font-bold" :style="previewMainStyle">{{ t('settings.dlPreviewMain') }}</p>
-                  <p v-if="dlConfig.showTranslation" class="truncate" :style="previewTransStyle">
-                    {{ t('settings.dlPreviewTrans') }}
-                  </p>
-                  <!-- 显示翻译时浮窗只显示当前句（歌词+翻译），不再预告下一句 -->
-                  <p v-if="!dlConfig.showTranslation" class="truncate" :style="previewPendingStyle">{{ t('settings.dlPreviewPending') }}</p>
-                </div>
-
-                <!-- 显示 -->
-                <div class="mt-5 mb-3 flex items-center gap-2">
-                  <span class="text-xs font-medium text-zinc-400">{{ t('settings.dlDisplay') }}</span>
-                  <span class="h-px flex-1 bg-zinc-100 dark:bg-zinc-800"></span>
-                </div>
-                <div class="grid grid-cols-1 gap-x-8 gap-y-4 sm:grid-cols-2">
-                  <!-- 开关 -->
-                  <div class="flex items-center justify-between gap-3">
-                    <span class="text-zinc-700 dark:text-zinc-200">{{ t('settings.dlShow') }}</span>
-                    <BaseSwitch
-                      :model-value="dlEnabled"
-                      data-testid="dl-switch"
-                      size="sm"
-                      :label="dlEnabled ? t('desktopLyrics.enabled') : t('desktopLyrics.disabled')"
-                      @update:model-value="() => dlToggle()"
-                    />
-                  </div>
-                  <!-- 显示行数 -->
-                  <div class="flex items-center justify-between gap-3">
-                    <span class="text-zinc-700 dark:text-zinc-200">{{ t('settings.dlLines') }}</span>
-                    <BaseButtonGroup
-                      :model-value="String(dlConfig.lines)"
-                      :items="dlLineItems"
-                      size="sm"
-                      @update:model-value="onDlLinesChange"
-                    />
-                  </div>
-                  <!-- 显示翻译：有翻译的行在歌词下方显示译文副行（一行歌词、一行翻译） -->
-                  <div class="flex items-center justify-between gap-3">
-                    <span class="text-zinc-700 dark:text-zinc-200">{{ t('settings.dlTranslation') }}</span>
-                    <BaseSwitch
-                      v-model="dlConfig.showTranslation"
-                      size="sm"
-                      :label="t('settings.dlTranslation')"
-                    />
-                  </div>
-                  <!-- 对齐方式（选项较多，独占一行） -->
-                  <div class="flex items-center justify-between gap-3 sm:col-span-2">
-                    <span class="shrink-0 text-zinc-700 dark:text-zinc-200">{{ t('settings.dlAlign') }}</span>
-                    <BaseButtonGroup
-                      :model-value="dlConfig.align"
-                      :items="filteredDlAlignItems"
-                      size="sm"
-                      @update:model-value="onDlAlignChange"
-                    />
-                  </div>
-                </div>
-
-                <!-- 样式 -->
-                <div class="mt-5 mb-3 flex items-center gap-2">
-                  <span class="text-xs font-medium text-zinc-400">{{ t('settings.dlStyle') }}</span>
-                  <span class="h-px flex-1 bg-zinc-100 dark:bg-zinc-800"></span>
-                </div>
-                <div class="grid grid-cols-1 gap-x-8 gap-y-4 sm:grid-cols-2">
-                  <!-- 预设配色（独占一行）：点选后同时更新播放行 / 未播放行颜色 -->
-                  <div class="flex items-center justify-between gap-3 sm:col-span-2">
-                    <span class="shrink-0 text-zinc-700 dark:text-zinc-200">{{ t('settings.dlPreset') }}</span>
-                    <div class="w-28 shrink-0">
-                      <BaseSelect :model-value="dlPreset" :options="dlPresetOptions" size="sm" @update:model-value="onDlPresetChange" />
-                    </div>
-                  </div>
-                  <!-- 播放行颜色 -->
-                  <div class="flex items-center justify-between gap-3">
-                    <span class="text-zinc-700 dark:text-zinc-200">{{ t('settings.dlPlayColor') }}</span>
-                    <BaseColorPicker
-                      v-model="dlConfig.color"
-                      :presets="DL_PLAY_PRESETS"
-                      v-tooltip="t('settings.dlPlayColor')"
-                    />
-                  </div>
-                  <!-- 未播放行颜色 -->
-                  <div class="flex items-center justify-between gap-3">
-                    <span class="text-zinc-700 dark:text-zinc-200">{{ t('settings.dlPendingColor') }}</span>
-                    <BaseColorPicker
-                      v-model="dlConfig.pendingColor"
-                      :presets="DL_PENDING_PRESETS"
-                      v-tooltip="t('settings.dlPendingColor')"
-                    />
-                  </div>
-                  <!-- 描边 -->
-                  <div class="flex items-center justify-between gap-3">
-                    <span class="text-zinc-700 dark:text-zinc-200">{{ t('settings.dlOutline') }}</span>
-                    <div class="flex items-center gap-2">
-                      <BaseColorPicker
-                        v-model="dlConfig.outlineColor"
-                        :disabled="!dlConfig.outline"
-                        v-tooltip="t('settings.dlOutlineColor')"
-                      />
-                      <BaseCheckbox v-model="dlConfig.outline" size="sm" />
-                    </div>
-                  </div>
-                  <!-- 字体加粗 -->
-                  <div class="flex items-center justify-between gap-3">
-                    <span class="text-zinc-700 dark:text-zinc-200">{{ t('settings.dlBold') }}</span>
-                    <BaseCheckbox v-model="dlConfig.bold" size="sm" />
-                  </div>
-                  <!-- 字号（独占一行，滑杆拉满宽度） -->
-                  <div class="flex items-center gap-3 sm:col-span-2">
-                    <span class="shrink-0 text-zinc-700 dark:text-zinc-200">{{ t('settings.dlFontSize', { size: dlConfig.fontSize }) }}</span>
-                    <div class="w-full min-w-0 flex-1">
-                      <BaseSlider v-model="dlConfig.fontSize" :min="18" :max="56" :step="2" />
-                    </div>
-                  </div>
-                </div>
-
-                <!-- 背景 -->
-                <div class="mt-5 mb-3 flex items-center gap-2">
-                  <span class="text-xs font-medium text-zinc-400">{{ t('settings.dlBackground') }}</span>
-                  <span class="h-px flex-1 bg-zinc-100 dark:bg-zinc-800"></span>
-                </div>
-                <div class="grid grid-cols-1 gap-x-8 gap-y-4 sm:grid-cols-2">
-                  <!-- 背景颜色 -->
-                  <div class="flex items-center justify-between gap-3">
-                    <span class="text-zinc-700 dark:text-zinc-200">{{ t('settings.dlBgColor') }}</span>
-                    <BaseColorPicker v-model="dlConfig.bgColor" :title="t('settings.dlBgColor')" />
-                  </div>
-                  <!-- 背景不透明度 -->
-                  <div class="flex items-center gap-3">
-                    <span class="shrink-0 text-zinc-700 dark:text-zinc-200">
-                      {{ t('settings.dlBgOpacity', { value: Math.round(dlConfig.bgOpacity * 100) }) }}
-                    </span>
-                    <div class="w-full min-w-0 flex-1">
-                      <BaseSlider v-model="dlConfig.bgOpacity" :min="0" :max="0.85" :step="0.05" />
-                    </div>
-                  </div>
-                </div>
-                <p class="mt-4 text-xs leading-relaxed text-zinc-400">{{ t('settings.dlHint') }}</p>
-              </div>
-            </section>
-          </div>
+          <LyricsSettingsPanel />
         </section>
 
       <!-- ===== 通用 ===== -->

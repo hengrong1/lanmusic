@@ -6,7 +6,7 @@ import { TuningIcon as Tuning } from '@solar-icons/vue/linear/tuning'
 import { usePlayerStore } from '@/stores/player'
 import { useAmbient } from '@/composables/useAmbient'
 import { useNowPlayingStyle } from '@/composables/useNowPlayingStyle'
-import { useNav } from '@/composables/useNav'
+import { openSettingsDialog } from '@/composables/useSettingsDialog'
 import { CUSTOM_WINDOW_CONTROLS, IS_MAC } from '@/utils/platform'
 import { useI18n } from 'vue-i18n'
 import WindowControls from '@/components/WindowControls.vue'
@@ -40,11 +40,9 @@ watch(() => player.current?.albumId, (id) => void setAlbum(id), { immediate: tru
 
 const collapseTip = computed(() => `${tr('player.collapseNowPlaying')} (Esc)`)
 
-const nav = useNav()
-/** 跳转设置页「音效」分区（均衡器）：先收起播放页再进设置（浮层会盖住设置页） */
+/** 均衡器快捷钮：直接弹出均衡器弹窗（不离开播放页、不跳转设置页） */
 function goEqSettings() {
-  emit('close')
-  nav.go({ view: 'settings', section: 'audio' })
+  openSettingsDialog('audio')
 }
 
 // ---- 布局切换：装扮面板选中的预设映射到 stage 组件 ----

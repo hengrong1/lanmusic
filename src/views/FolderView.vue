@@ -9,6 +9,7 @@ import TrackTable from '@/components/TrackTable.vue'
 import EmptyState from '@/components/EmptyState.vue'
 import { BaseButton } from '@/components/ui'
 import { useNav } from '@/composables/useNav'
+import { useRouteScroll } from '@/composables/useRouteScroll'
 import { usePlayerStore } from '@/stores/player'
 import { useStagger } from '@/composables/useStagger'
 import { toast } from '@/composables/useToast'
@@ -33,6 +34,9 @@ const folderPath = computed(() => nav.current.value.folderPath ?? '')
 const segments = computed(() => (folderPath.value ? folderPath.value.split('/') : []))
 
 const root = ref<HTMLElement | null>(null)
+/** 子目录列表滚动容器（与歌曲表的 VirtualList 分开记位置） */
+const foldersEl = ref<HTMLElement | null>(null)
+useRouteScroll(foldersEl, 'folders')
 useStagger(
   root,
   computed(() => !loading.value),
@@ -132,7 +136,7 @@ function playAll() {
 
     <template v-else>
       <!-- 子目录 -->
-      <div v-if="folders.length" class="shrink-0 overflow-y-auto px-6 pb-3" style="max-height: 40%">
+      <div v-if="folders.length" ref="foldersEl" class="shrink-0 overflow-y-auto px-6 pb-3" style="max-height: 40%">
         <div class="grid grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-4">
           <button
             v-for="f in folders"

@@ -1,5 +1,6 @@
 <script setup lang="ts" generic="T">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { useRouteScroll } from '@/composables/useRouteScroll'
 
 const props = withDefaults(
   defineProps<{
@@ -10,8 +11,10 @@ const props = withDefaults(
     /** 滚动容器内部顶部/底部留白（px）：给首尾行的圆角卡片光晕留呼吸空间，虚拟滚动数学已含偏移 */
     padTop?: number
     padBottom?: number
+    /** 视图主列表：返回上一页时恢复滚动位置（队列面板等常驻列表不传） */
+    restoreScroll?: boolean
   }>(),
-  { buffer: 8, padTop: 0, padBottom: 0 },
+  { buffer: 8, padTop: 0, padBottom: 0, restoreScroll: false },
 )
 
 const emit = defineEmits<{ nearEnd: []; scroll: [e: Event] }>()
@@ -20,6 +23,10 @@ const container = ref<HTMLElement | null>(null)
 const scrollTop = ref(0)
 const viewportHeight = ref(600)
 let resizeObserver: ResizeObserver | null = null
+
+// 视图主列表（TrackTable）：返回上一页时恢复滚动位置（key 后缀与文件夹子目录列表区分）。
+// 恢复目标超出已加载页时 emit('nearEnd') 让上层继续翻页（全部歌曲的分页加载）。
+const restoreCtrl = props.restoreScroll ? useRouteScroll(container, 'list', () => emit('nearEnd')) : null
 
 onMounted(() => {
   if (container.value) {
@@ -94,7 +101,7 @@ function isIndexVisible(index: number): boolean {
   const st = container.value.scrollTop
   return top >= st - 1 && top + props.itemHeight <= st + container.value.clientHeight + 1
 }
-defineExpose({ scrollToTop, scrollToIndex, isIndexVisible })
+defineExpose({ scrollToTop, scrollToIndex, isIndexVisible, cancelRestore: () => restoreCtrl?.cancel() })
 </script>
 
 <template>

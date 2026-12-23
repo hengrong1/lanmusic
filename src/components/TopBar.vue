@@ -17,6 +17,7 @@ import { useNav } from '@/composables/useNav'
 import { useSidebar } from '@/composables/useSidebar'
 import { useTheme } from '@/composables/useTheme'
 import { getSearchSettings } from '@/composables/useSearchSettings'
+import { openSettingsDialog } from '@/composables/useSettingsDialog'
 import { useLibraryStore } from '@/stores/library'
 import { usePlayerStore } from '@/stores/player'
 import { api } from '@/api/commands'
@@ -232,10 +233,10 @@ function clearSearch() {
   replaceSearch('')
 }
 
-/** 跳转设置页「搜索」分区（搜索框右侧齿轮按钮；先收起下拉再走） */
+/** 搜索框右侧齿轮：直接弹出搜索设置弹窗（不跳转设置页）；先收起下拉 */
 function goSearchSettings() {
   closeDropdown()
-  go({ view: 'settings', section: 'search' })
+  openSettingsDialog('search')
 }
 
 function cycleTheme() {

@@ -12,6 +12,7 @@ import NowPlayingView from '@/components/NowPlayingView.vue'
 import NpAmbientBg from '@/components/NpAmbientBg.vue'
 import Toast from '@/components/Toast.vue'
 import MvPlayer from '@/components/MvPlayer.vue'
+import SettingsDialogHost from '@/components/SettingsDialogHost.vue'
 import { useUpdater } from '@/composables/useUpdater'
 import TracksView from '@/views/TracksView.vue'
 // 非默认视图懒加载：首屏只需要 TracksView，其余视图切过去时再加载（本地加载，几乎无感）。
@@ -38,6 +39,7 @@ import { isFocusModeEnabled } from '@/composables/useFocusMode'
 import { hideTooltip } from '@/directives/tooltip'
 import { useTrayMenu } from '@/composables/useTrayMenu'
 import { useSettingsJump } from '@/composables/useSettingsJump'
+import { useSettingsDialog } from '@/composables/useSettingsDialog'
 import { useMvPlayer } from '@/composables/useMvPlayer'
 import { useThemeColor } from '@/composables/useThemeColor'
 import { useBackground } from '@/composables/useBackground'
@@ -104,6 +106,7 @@ watch(
 
 const queueOpen = ref(false)
 const nowPlaying = ref(false)
+const settingsDialog = useSettingsDialog()
 
 // 桌面歌词：初始化同步监听并恢复上次开启状态（主窗口内仅此一次）
 useDesktopLyrics()
@@ -132,7 +135,13 @@ const focusDelayMs = () => {
   return Number.isFinite(s) && s > 0 ? s * 1000 : 5000
 }
 const focusActive = computed(
-  () => focusEnabled() && nowPlaying.value && player.playing && !skinOpen.value && !queueOpen.value,
+  () =>
+    focusEnabled() &&
+    nowPlaying.value &&
+    player.playing &&
+    !skinOpen.value &&
+    !queueOpen.value &&
+    !settingsDialog.value, // 快捷设置弹窗打开时暂停专注（如播放页均衡器弹窗调节中）
 )
 
 /** 启动/重置专注计时（延时可在设置调整） */
@@ -450,6 +459,7 @@ window.addEventListener('keydown', (e) => {
     <ConfirmDialog />
     <CloseConfirmDialog />
     <UpdateDialog />
+    <SettingsDialogHost />
     <MvPlayer />
     <!-- 播放页环境：全窗渐变（含播放条背后）+ 上滑的内容层。z-15 低于播放条，播放条透明浮于其上 -->
     <div class="pointer-events-none absolute inset-0 z-[15] overflow-hidden" :style="{ '--np-accent': npAccent }">

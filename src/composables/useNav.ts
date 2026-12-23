@@ -5,6 +5,40 @@ import type { NavRoute } from '@/types'
 const current = ref<NavRoute>({ view: 'tracks' })
 const history = ref<NavRoute[]>([])
 
+/** ---- 视图滚动位置记忆（见 useRouteScroll.ts）----
+ * 重新进入同一路由（返回上一页 / 侧栏或快捷入口切回）时恢复离开时的位置：
+ * 按「路由 key + 容器后缀」存取（同一路由下可能有多个滚动容器，如文件夹视图
+ * 的子目录列表 + 歌曲表）。首次进入的路由没有记录，自然从顶部开始。 */
+const scrollPositions = new Map<string, number>()
+
+/** 路由的稳定字符串 key（只含语义字段，与属性插入顺序无关） */
+export function routeKeyOf(r: NavRoute): string {
+  return [
+    r.view,
+    r.albumId ?? '',
+    r.artistId ?? '',
+    r.playlistId ?? '',
+    r.search ?? '',
+    r.recent ? 1 : 0,
+    r.favorites ? 1 : 0,
+    r.folderPath ?? '',
+    r.section ?? '',
+  ].join('\u0001')
+}
+
+export function currentRouteKey(): string {
+  return routeKeyOf(current.value)
+}
+
+export function rememberRouteScroll(key: string, top: number) {
+  scrollPositions.set(key, Math.max(0, top))
+}
+
+/** containerKey 形如 `${routeKey}::${suffix}`；有离开时记录的位置就恢复 */
+export function consumeRouteScrollRestore(containerKey: string): number | null {
+  return scrollPositions.get(containerKey) ?? null
+}
+
 export function useNav() {
   /** 路由是否实质相同：仅比较关键参数（view + 各 id + 标记），忽略显示用的 title/name */
   function sameRoute(a: NavRoute, b: NavRoute): boolean {
@@ -52,7 +86,8 @@ export function useNav() {
 
   function back() {
     const prev = history.value.pop()
-    if (prev) current.value = prev
+    if (!prev) return
+    current.value = prev
   }
 
   return { current, go, replaceSearch, back, canBack: computed(() => history.value.length > 0) }

@@ -7,6 +7,7 @@ import EmptyState from '@/components/EmptyState.vue'
 import { useLibraryStore } from '@/stores/library'
 import { usePlayerStore } from '@/stores/player'
 import { useNav } from '@/composables/useNav'
+import { useRouteScroll } from '@/composables/useRouteScroll'
 import { useStagger } from '@/composables/useStagger'
 import { toast } from '@/composables/useToast'
 import { api } from '@/api/commands'
@@ -26,6 +27,7 @@ const loading = ref(false)
 const totalLabel = computed(() => t('common.albumsCount', { count: total.value.toLocaleString() }))
 
 const root = ref<HTMLElement | null>(null)
+useRouteScroll(root)
 useStagger(root, computed(() => albums.value.length > 0 || !loading.value))
 
 async function load() {

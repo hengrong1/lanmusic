@@ -86,15 +86,19 @@ function syncQuery() {
 }
 
 onMounted(syncQuery)
+// 用 getter 数组逐个比较各字段（不是每次返回新数组）：离开 tracks 去设置/专辑等页面时
+// 这些字段可能变化，但本视图已不在前台，不能再按新路由重查（会把已翻页列表重置回第一页）
 watch(
-  () => [
-    nav.current.value.albumId,
-    nav.current.value.artistId,
-    nav.current.value.search,
-    nav.current.value.recent,
-    nav.current.value.favorites,
+  [
+    () => nav.current.value.albumId,
+    () => nav.current.value.artistId,
+    () => nav.current.value.search,
+    () => nav.current.value.recent,
+    () => nav.current.value.favorites,
   ],
-  syncQuery,
+  () => {
+    if (nav.current.value.view === 'tracks') syncQuery()
+  },
 )
 
 const adding = ref(false)

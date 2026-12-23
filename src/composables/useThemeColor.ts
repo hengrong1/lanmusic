@@ -8,9 +8,12 @@ import { hexToRgba, type AmbientPalette } from '@/utils/color'
  * 实现：项目全部强调色走 Tailwind 的 violet-* 工具类，v4 下这些类编译为
  * `var(--color-violet-*)` 引用——选中预设后在 <html> 上覆盖这组变量（Ant 第 6 阶
  * 对齐 violet-500 作为全局强调色），全部 violet-* 类（含 /透明度修饰符的 color-mix）
- * 随之换肤，无需改动任何类名；未选择时移除覆盖，回落 Tailwind 原生紫。
+ * 随之换肤，无需改动任何类名；默认（未选/旧档无效）回落蓝色预设（原为原生紫）。
  * 同时同步 --accent（播放条滑块在非播放页的填充色；播放页会按封面主色内联覆盖）。
  */
+
+/** 默认主题色：blue（拂晓蓝）——未选过/存档无效时使用 */
+export const DEFAULT_THEME_COLOR = 'blue'
 
 export interface ThemeColorPreset {
   key: string
@@ -87,17 +90,19 @@ export const THEME_COLOR_PRESETS: ThemeColorPreset[] = [
 ]
 
 const STORAGE_KEY = 'lm.themeColor'
-/** 当前选中的预设 key；null = 默认紫（不覆盖任何变量） */
-const selected = ref<string | null>(localStorage.getItem(STORAGE_KEY))
+/** 按 key 取预设；缺失/无效（含旧档里的未知值）一律回落默认蓝 */
+function resolvePreset(key: string | null): ThemeColorPreset {
+  return (
+    THEME_COLOR_PRESETS.find((p) => p.key === key) ??
+    THEME_COLOR_PRESETS.find((p) => p.key === DEFAULT_THEME_COLOR)!
+  )
+}
+/** 当前选中的预设 key；默认蓝（写入默认值前不落盘，干净启动与显式选蓝等价） */
+const selected = ref<string>(resolvePreset(localStorage.getItem(STORAGE_KEY)).key)
 
-function apply(key: string | null) {
+function apply(key: string) {
   const root = document.documentElement.style
-  const preset = THEME_COLOR_PRESETS.find((p) => p.key === key)
-  if (!preset) {
-    for (const step of STEPS) root.removeProperty(`--color-violet-${step}`)
-    root.removeProperty('--accent')
-    return
-  }
+  const preset = resolvePreset(key)
   // Ant 阶与 violet 阶错一位对齐：Ant-6（品牌色）落到 violet-500，Ant-5 → 400（悬停亮档），
   // Ant-7 → 600（文字深档）；violet-950 无对应阶，复用最深一档
   STEPS.forEach((step, i) => {
@@ -110,20 +115,11 @@ watchEffect(() => apply(selected.value))
 
 /**
  * 当前主题色的环境色派生（useAmbient 的兜底：无封面/提取失败/切歌间隙时用）。
- * 未选主题色时精确复刻默认紫的旧兜底值；选了主题色则整体跟随：
- * 亮档（Ant-5）做强调、再亮一档（Ant-4）做第二色，辉光/深底用品牌色混黑近似原 hsl 亮度。
+ * 整体跟随主题色（默认蓝）：亮档（Ant-5）做强调、再亮一档（Ant-4）做第二色，
+ * 辉光/深底用品牌色混黑近似原 hsl 亮度。
  */
 export function themeAmbientPalette(): AmbientPalette {
-  const preset = THEME_COLOR_PRESETS.find((p) => p.key === selected.value)
-  if (!preset) {
-    return {
-      accent: '#a78bfa',
-      accent2: '#c084fc',
-      accentSoft: 'rgba(167, 139, 250, 0.45)',
-      glow: '#2e1065',
-      deep: '#09090b',
-    }
-  }
+  const preset = resolvePreset(selected.value)
   const light = preset.scale[4]
   const brand = preset.scale[5]
   return {
@@ -136,10 +132,15 @@ export function themeAmbientPalette(): AmbientPalette {
 }
 
 export function useThemeColor() {
+  /** 传 null / 无效 key = 恢复默认蓝（同时清掉存档） */
   function setThemeColor(key: string | null) {
-    selected.value = key
-    if (key) localStorage.setItem(STORAGE_KEY, key)
-    else localStorage.removeItem(STORAGE_KEY)
+    if (key && THEME_COLOR_PRESETS.some((p) => p.key === key)) {
+      selected.value = key
+      localStorage.setItem(STORAGE_KEY, key)
+    } else {
+      selected.value = DEFAULT_THEME_COLOR
+      localStorage.removeItem(STORAGE_KEY)
+    }
   }
   return { themeColor: selected, presets: THEME_COLOR_PRESETS, setThemeColor }
 }

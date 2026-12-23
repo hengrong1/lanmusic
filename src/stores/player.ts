@@ -81,6 +81,8 @@ export const usePlayerStore = defineStore('player', () => {
   const queue = ref<Track[]>([])
   const index = ref(-1)
   const playing = ref(false)
+  /** 启动恢复队列快照中（restore 异步加载曲目期间）：此时 current 落位不算切歌 */
+  const restoring = ref(false)
   const buffering = ref(false)
   const position = ref(0)
   const duration = ref(0)
@@ -920,6 +922,15 @@ export const usePlayerStore = defineStore('player', () => {
 
   /** 启动时恢复完整播放队列（快照中的歌曲已删除则跳过），并恢复歌词与进度 */
   async function restore() {
+    restoring.value = true
+    try {
+      await restoreInner()
+    } finally {
+      restoring.value = false
+    }
+  }
+
+  async function restoreInner() {
     let tracks: Track[] = []
     let startIndex = 0
 
@@ -978,6 +989,7 @@ export const usePlayerStore = defineStore('player', () => {
     queue,
     index,
     playing,
+    restoring,
     buffering,
     position,
     duration,

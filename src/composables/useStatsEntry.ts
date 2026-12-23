@@ -10,6 +10,13 @@ import { ref } from 'vue'
 const KEY = 'lm.statsEnabled'
 const enabled = ref(localStorage.getItem(KEY) === '1')
 
+/** 当前统计页签（模块级单例）：视图随路由重建时保留上次页签，
+ *  与「返回恢复滚动位置」配套（否则页签回到默认、滚动位置对不上内容） */
+const statsTab = ref<'listen' | 'health' | 'diag'>('listen')
+export function useStatsTab() {
+  return statsTab
+}
+
 export function useStatsEntry() {
   function setStatsEnabled(v: boolean) {
     enabled.value = v
