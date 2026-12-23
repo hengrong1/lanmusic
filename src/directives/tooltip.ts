@@ -219,6 +219,11 @@ export const tooltip: Directive<HTMLElement, string | null | undefined> = {
   },
 }
 
+/** 立即收起当前气泡（专注模式等「元素仍在鼠标下但界面该退场」的场景由外部显式调用） */
+export function hideTooltip() {
+  hide()
+}
+
 /** 主窗口与各独立窗口（歌词 / 托盘）都要注册一次 */
 export function installTooltip(app: App) {
   app.directive('tooltip', tooltip)

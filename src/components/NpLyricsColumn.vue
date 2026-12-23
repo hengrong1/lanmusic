@@ -199,7 +199,7 @@ const subToggleOn =
       </template>
     </div>
     <div class="min-h-0 flex-1">
-      <LyricsPanel :align="align" />
+      <LyricsPanel :align="align" :focus-hidden="props.focusHidden" />
     </div>
   </div>
 </template>

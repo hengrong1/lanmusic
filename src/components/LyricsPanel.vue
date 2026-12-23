@@ -9,8 +9,9 @@ const { t } = useI18n()
 const player = usePlayerStore()
 const container = ref<HTMLElement | null>(null)
 
-/** 歌词行对齐：center = 居中（经典/上下），left = 靠左（黑胶） */
-withDefaults(defineProps<{ align?: 'center' | 'left' }>(), { align: 'center' })
+/** 专注模式隐藏态：歌词行悬停跳转块随控制一起退场（鼠标移出专注态后再恢复）。
+ *  气泡由 App 在进入专注时统一收起（hideTooltip），这里只负责隐藏跳转块本身 */
+const props = withDefaults(defineProps<{ align?: 'center' | 'left'; focusHidden?: boolean }>(), { align: 'center' })
 
 // ---- QRC 逐字高亮：由 KaraokeWords 子组件自驱动 rAF 渐变填充，
 //      本组件不再每帧重渲染（进度时钟只驱动子组件的几个词） ----
@@ -125,8 +126,8 @@ onMounted(() => void nextTick(scrollToActive))
         v-for="(line, i) in player.lyricsLines"
         :key="i"
         :data-idx="i"
-        class="group relative flex items-center"
-        :class="line.text ? 'py-2.5' : 'py-0.5'"
+        class="relative flex items-center"
+        :class="[line.text ? 'py-2.5' : 'py-0.5', props.focusHidden ? '' : 'group']"
       >
         <!-- 左侧跳转按钮：悬停到该行时才显示（淡入 + 右滑入），点击跳转；歌词文字本身不响应点击。
              按钮形状底色/描边用歌词强调色半透明，hover 加深，见 .lyric-jump 样式。

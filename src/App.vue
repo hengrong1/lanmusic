@@ -35,6 +35,7 @@ import { useMediaControls } from '@/composables/useMediaControls'
 import { useNowPlaying } from '@/composables/useNowPlaying'
 import { useDesktopLyrics } from '@/composables/useDesktopLyrics'
 import { isFocusModeEnabled } from '@/composables/useFocusMode'
+import { hideTooltip } from '@/directives/tooltip'
 import { useTrayMenu } from '@/composables/useTrayMenu'
 import { useSettingsJump } from '@/composables/useSettingsJump'
 import { useMvPlayer } from '@/composables/useMvPlayer'
@@ -184,6 +185,11 @@ watch(focusActive, (active) => {
     // 恢复播放/打开播放页时启动 5s 无操作计时
     armFocusTimer()
   }
+})
+// 进入专注模式时收起悬停提示气泡：指针没动，滑出/退场的元素不会触发 mouseleave，
+// 固定定位在光标处的气泡（歌词跳转、校准按钮、艺人/专辑等）会凭空留在画面上
+watch(npFocus, (hidden) => {
+  if (hidden) hideTooltip()
 })
 
 /** 播放页环境强调色：歌词强调色变量从这里下发；渐变背景移入 NpAmbientBg（双层交叉淡入 + 光斑呼吸） */

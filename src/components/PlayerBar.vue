@@ -471,6 +471,19 @@ const hoverLyric = computed(() => {
 })
 /** 气泡水平位置（像素，相对滑条容器左边），跟随鼠标；两端收边避免溢出到时间文字上 */
 const bubbleLeftPx = ref(48)
+
+// 专注模式隐藏时清掉悬停态：指针没动时播放条整体滑出不会触发 mouseleave，
+// 回弹后进度气泡 / 音量气泡 / 艺人浮层会凭空挂着
+watch(
+  () => props.focusHidden,
+  (hidden) => {
+    if (!hidden) return
+    progressHover.value = false
+    volHover.value = false
+    artistsPopOpen.value = false
+    clearTimeout(artistsPopTimer)
+  },
+)
 const bubblePosStyle = computed(() => ({
   left: `${bubbleLeftPx.value}px`,
   transform: 'translateX(-50%)',
