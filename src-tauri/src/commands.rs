@@ -1020,6 +1020,21 @@ pub async fn now_playing_enable(app: AppHandle, enabled: bool) -> Result<(), Str
         .map_err(|e| e.to_string())?
 }
 
+/// 推送 macOS 菜单栏歌词 / Touch Bar 歌词状态（切歌、换行、播放状态变化 + 1Hz 进度心跳）。
+/// 非 macOS 平台为空操作（前端只在 macOS 调用）
+#[tauri::command]
+pub fn mac_menubar_update(app: AppHandle, payload: serde_json::Value) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_menubar::update(&app, payload)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, payload);
+        Ok(())
+    }
+}
+
 #[tauri::command]
 pub fn get_stream_url(state: State<'_, AppState>, id: i64) -> Result<String, String> {
     {

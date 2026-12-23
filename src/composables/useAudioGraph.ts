@@ -6,8 +6,10 @@ import { usePlayerStore } from '@/stores/player'
 // 频谱（useSpectrum）、均衡器、音量归一化都必须挂在这同一张图上，不能各自创建 source。
 //
 // 链路：source -> inputGain -> [10 段 BiquadFilter(peaking)] -> normalizeGain -> analyser -> destination
-// - audio.volume（用户音量）在 source 节点之前生效（MediaElementAudioSourceNode 仍受元素音量影响），保持不变
-// - inputGain：纯透传（保留扩展位）
+// - inputGain：用户音量 / 静音（0..1 线性）。WebKit（WKWebView）在 createMediaElementSource
+//   接入 Web Audio 后会让 audio.volume / audio.muted 对输出失效（WebKit bug 233204），
+//   因此图存在时由 inputGain 统一承担用户音量；图未建立时仍走 audio.volume（见 player.ts::applyOutput）
+// - 元素侧音量在图就绪后置 1 / 非静音，避免在会叠加元素音量的浏览器里双重衰减
 // - BiquadFilter 段：图形均衡器
 // - normalizeGain：ReplayGain / 音量归一化（在用户音量之上再乘一个修正增益）
 // - analyser：频谱取样，串在主输出链上（normalizeGain -> analyser -> destination），
@@ -49,6 +51,24 @@ let normGain: GainNode | null = null
 let analyser: AnalyserNode | null = null
 let createFailed = false
 let gestureArmed = false
+/** 用户输出音量目标（0..1，已折算静音）：图未建时暂存，建图时落到 inputGain */
+let pendingOutputVolume = 1
+
+/** 写入用户输出音量（0..1）：图就绪时驱动 inputGain，否则只暂存待建图应用 */
+export function setOutputVolume(v: number) {
+  const val = Math.min(1, Math.max(0, Number.isFinite(v) ? v : 0))
+  pendingOutputVolume = val
+  if (!ctx || !inputGain) return
+  const t = ctx.currentTime
+  const p = inputGain.gain
+  p.cancelScheduledValues(t)
+  p.setValueAtTime(val, t)
+}
+
+/** 共享 Web Audio 图是否已就绪（就绪后元素音量/静音失效，用户音量改走 inputGain） */
+export function hasAudioGraph(): boolean {
+  return !!(ctx && inputGain)
+}
 
 function resumeIfNeeded() {
   if (ctx && ctx.state === 'suspended') void ctx.resume().catch(() => {})
@@ -199,6 +219,8 @@ export function ensureGraph(): AudioGraph | null {
     ctx = new AudioContext()
     source = ctx.createMediaElementSource(player.audio)
     inputGain = ctx.createGain()
+    // 用户输出音量（含静音）由 inputGain 承担，接上建图前累计的目标值
+    inputGain.gain.value = pendingOutputVolume
     bands = EQ_FREQS.map((f) => {
       const b = ctx!.createBiquadFilter()
       b.type = 'peaking'
@@ -223,6 +245,12 @@ export function ensureGraph(): AudioGraph | null {
     node.connect(normGain)
     normGain.connect(analyser)
     analyser.connect(ctx.destination)
+
+    // 图链路已通：WebKit 接入 MediaElementSource 后忽略元素音量/静音，把元素侧固定为
+    // 满音量未静音（实际音量在 inputGain），同时避免 Chromium 等叠加元素音量导致双重衰减。
+    // 放在接链成功之后，建图中途失败时元素侧仍保持原来的音量/静音
+    player.audio.volume = 1
+    player.audio.muted = false
 
     // 应用已保存的 EQ 与归一化状态
     applyEqState(pendingEq)

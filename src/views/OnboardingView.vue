@@ -10,6 +10,8 @@ import { useThemeColor } from '@/composables/useThemeColor'
 import { useSpectrumMode } from '@/composables/useSkin'
 import { toast } from '@/composables/useToast'
 import { errorText } from '@/i18n/error'
+import { IS_MAC } from '@/utils/platform'
+import TrafficLights from '@/components/TrafficLights.vue'
 
 /**
  * 首次启动引导（由 main.ts 按 DB 的 `app.onboarded` 决定渲染，完成/跳过时写标记）。
@@ -95,9 +97,12 @@ function prev() {
 
 <template>
   <div class="flex h-screen w-screen flex-col bg-zinc-100 text-zinc-900 dark:bg-zinc-950 dark:text-zinc-100">
-    <!-- 无边框窗口：顶部拖拽区 + 跳过 -->
+    <!-- 无边框窗口：顶部拖拽区 + 跳过；macOS 原生红绿灯已隐藏，左侧自绘 TrafficLights -->
     <div data-tauri-drag-region class="flex h-11 shrink-0 items-center justify-between px-4">
-      <div data-tauri-drag-region class="text-xs font-medium text-zinc-400">LanMusic</div>
+      <div class="flex items-center gap-2">
+        <TrafficLights v-if="IS_MAC" />
+        <div data-tauri-drag-region class="text-xs font-medium text-zinc-400">LanMusic</div>
+      </div>
       <button
         class="cursor-pointer rounded-md px-2 py-1 text-xs text-zinc-400 transition-colors hover:bg-zinc-500/10 hover:text-zinc-600 dark:hover:text-zinc-200"
         @click="finish"

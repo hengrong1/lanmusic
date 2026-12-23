@@ -8,6 +8,8 @@ mod fonts;
 mod global_shortcuts;
 mod keyring;
 mod lyrics;
+#[cfg(target_os = "macos")]
+mod macos_menubar;
 mod media_controls;
 mod metadata;
 mod network;
@@ -179,7 +181,10 @@ pub fn run() {
             prune_old_logs(app.handle());
 
             // 主窗口：在 Rust 侧按平台创建（官方《窗口自定义》推荐做法）
-            // - macOS：保留原生红绿灯，仅透明化标题栏（fullSizeContentView），内容延伸到标题栏下方
+            // - macOS：保留系统窗口框架（圆角/阴影/边缘缩放/双击缩放）。
+            // 标题栏必须用 Overlay + hidden_title：Content 铺满整个窗口（fullSizeContentView），
+            // 标题文字隐藏；若用 Transparent 则 fullSizeContentView=false，系统标题栏仍占位并显示标题。
+            // 原生红绿灯随后隐藏，由前端自绘（见下方 macOS 块）
             // - Windows/Linux：完全无边框（decorations: false），由前端自绘控制按钮
             let win_builder = tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::default())
                 .title("LanMusic")
@@ -190,25 +195,39 @@ pub fn run() {
             #[cfg(windows)]
             let win_builder = win_builder.additional_browser_args(WEBVIEW2_BROWSER_ARGS);
             #[cfg(target_os = "macos")]
-            let win_builder = win_builder.title_bar_style(tauri::TitleBarStyle::Transparent);
+            let win_builder = win_builder
+                .title_bar_style(tauri::TitleBarStyle::Overlay)
+                .hidden_title(true);
             #[cfg(not(target_os = "macos"))]
             let win_builder = win_builder.decorations(false);
             #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
             let window = win_builder.build().map_err(|e| e.to_string())?;
 
             // macOS：设置原生窗口背景色（跟随系统深浅色外观），
-            // 避免启动首帧白闪，以及窗口圆角处露出默认底色
+            // 避免启动首帧白闪，以及窗口圆角处露出默认底色；
+            // 同时隐藏原生红绿灯——由前端 TrafficLights 在左上角自绘（样式/失焦置灰对齐原生）。
+            // 只隐藏按钮而不改无边框：保留系统窗口圆角、阴影、边缘缩放与双击标题栏缩放行为
             #[cfg(target_os = "macos")]
             {
-                use objc2_app_kit::{NSColor, NSWindow};
+                use objc2_app_kit::{NSColor, NSWindow, NSWindowButton};
                 let ns_window_ptr = window.ns_window().unwrap() as *mut NSWindow;
                 let ns_window = unsafe { &*ns_window_ptr };
                 ns_window.setBackgroundColor(Some(&NSColor::windowBackgroundColor()));
+                for button in [
+                    NSWindowButton::CloseButton,
+                    NSWindowButton::MiniaturizeButton,
+                    NSWindowButton::ZoomButton,
+                ] {
+                    if let Some(btn) = ns_window.standardWindowButton(button) {
+                        btn.setHidden(true);
+                    }
+                }
             }
 
             // 系统级「正在播放」（SMTC / Now Playing / MPRIS，默认开启）。
             // 必须在主窗口创建之后：Windows 侧要拿 hwnd 绑 SMTC（缺失会 panic）。
             // 用户主动关闭过的（lm.nowPlaying='0'），前端启动对账时会调 now_playing_enable(false) 关掉。
+            // macOS 例外：不启用（系统 Now Playing 会在 Touch Bar 显示媒体进度条盖住歌词栏，见 now_playing.rs::init）
             now_playing::init(app.handle());
 
             // 关闭窗口行为：
@@ -432,6 +451,11 @@ pub fn run() {
                 );
             }
 
+            // macOS：菜单栏歌词状态栏项（原生自绘）与主窗口 Touch Bar 歌词。
+            // 必须在 Tauri 托盘（"main-tray"）与主窗口创建之后；显隐互斥由前端设置推送触发
+            #[cfg(target_os = "macos")]
+            macos_menubar::init(app.handle());
+
             // 诊断：Rust setup 阶段耗时（不含 WebView 首帧渲染）
             diagnostics::SETUP_MS.store(setup_started.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
 
@@ -462,6 +486,7 @@ pub fn run() {
             commands::now_playing_set,
             commands::now_playing_state,
             commands::now_playing_enable,
+            commands::mac_menubar_update,
             commands::get_track,
             commands::get_tracks_by_ids,
             commands::get_stream_url,
@@ -581,7 +606,7 @@ const TRAY_MENU_W: f64 = 288.0;
 const TRAY_MENU_H: f64 = 184.0;
 
 /// 托盘点击：菜单弹窗已显示则收起，否则按托盘图标位置弹出
-fn toggle_tray_menu(app: &AppHandle, cursor: PhysicalPosition<f64>, tray_rect: tauri::Rect) {
+pub(crate) fn toggle_tray_menu(app: &AppHandle, cursor: PhysicalPosition<f64>, tray_rect: tauri::Rect) {
     let Some(w) = app.get_webview_window("tray") else {
         return;
     };

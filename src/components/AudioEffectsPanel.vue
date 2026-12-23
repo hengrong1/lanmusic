@@ -1,17 +1,23 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { BaseSwitch, BaseButton } from '@/components/ui'
+import { BaseSwitch, BaseButton, BaseSlider } from '@/components/ui'
 import EqualizerPanel from '@/components/EqualizerPanel.vue'
 import { normEnabled, setNormalizeEnabled, setNormalizeGain } from '@/composables/useAudioGraph'
 import { useSleepTimer, SLEEP_PRESETS } from '@/composables/useSleepTimer'
 import { useMediaControls } from '@/composables/useMediaControls'
 import { useNowPlaying, setNowPlayingEnabled } from '@/composables/useNowPlaying'
+import {
+  MENUBAR_WIDTH_MAX,
+  MENUBAR_WIDTH_MIN,
+  setMacMenuBar,
+  useMacMenuBar,
+} from '@/composables/useMacMenuBar'
 import { analyzeTrackLoudness } from '@/composables/useLoudness'
 import { usePlayerStore } from '@/stores/player'
 import { toast } from '@/composables/useToast'
 import { t as tr } from '@/i18n/translate'
-import { IS_WIN } from '@/utils/platform'
+import { IS_MAC, IS_WIN } from '@/utils/platform'
 
 const { t } = useI18n()
 const player = usePlayerStore()
@@ -82,6 +88,24 @@ function onNpToggle(v: boolean) {
     mediaOn.value = false
     toast(tr('toast.mediaKeysTookOver'), 'info')
   }
+}
+
+// ---------- macOS：菜单栏歌词 / Touch Bar 歌词（仅在 macOS 渲染本组设置） ----------
+const { config: macConfig } = useMacMenuBar()
+function onMacIconOnly(v: boolean) {
+  setMacMenuBar('iconOnly', v)
+}
+function onMacWidth(v: number) {
+  setMacMenuBar('width', v)
+}
+function onMacProgress(v: boolean) {
+  setMacMenuBar('showProgress', v)
+}
+function onMacControls(v: boolean) {
+  setMacMenuBar('showControls', v)
+}
+function onMacTouchBar(v: boolean) {
+  setMacMenuBar('touchBar', v)
 }
 </script>
 
@@ -156,10 +180,14 @@ function onNpToggle(v: boolean) {
       </div>
     </section>
 
-    <!-- 系统集成：系统级「正在播放」+ 全局媒体键热键（两者互斥，都响应硬件媒体键）。
-         两项都是「开关+一句说明」的单行设置，合并一张列表组卡，减少零碎空卡 -->
-    <section>
-      <div class="rounded-2xl shadow-sm hover-accent-border border border-zinc-200 bg-white p-1.5 text-sm dark:border-zinc-800 dark:bg-zinc-900">
+    <!-- 系统集成：Windows = 系统级「正在播放」+ 全局媒体键热键（两者互斥，都响应硬件媒体键）；
+         macOS = 菜单栏歌词 / Touch Bar 歌词（「系统正在播放」设置项只在 Windows 显示）。
+         均为「开关 + 一句说明」的单行设置，合并一张列表组卡，减少零碎空卡 -->
+    <section v-if="IS_WIN || IS_MAC">
+      <div
+        v-if="IS_WIN"
+        class="rounded-2xl shadow-sm hover-accent-border border border-zinc-200 bg-white p-1.5 text-sm dark:border-zinc-800 dark:bg-zinc-900"
+      >
         <div class="flex items-center justify-between gap-3 rounded-lg px-3 py-2.5 transition-colors hover:bg-zinc-50 dark:hover:bg-zinc-800/60">
           <div class="min-w-0">
             <p class="text-zinc-700 dark:text-zinc-200">{{ t('effects.nowPlaying') }}</p>
@@ -167,15 +195,76 @@ function onNpToggle(v: boolean) {
           </div>
           <BaseSwitch :model-value="npOn" size="sm" @update:model-value="onNpToggle" />
         </div>
-        <div
-          v-if="IS_WIN"
-          class="mt-0.5 flex items-center justify-between gap-3 rounded-lg px-3 py-2.5 transition-colors hover:bg-zinc-50 dark:hover:bg-zinc-800/60"
-        >
+        <div class="mt-0.5 flex items-center justify-between gap-3 rounded-lg px-3 py-2.5 transition-colors hover:bg-zinc-50 dark:hover:bg-zinc-800/60">
           <div class="min-w-0">
             <p class="text-zinc-700 dark:text-zinc-200">{{ t('effects.mediaKeys') }}</p>
             <p class="mt-0.5 text-xs text-zinc-400">{{ t('effects.mediaKeysDesc') }}</p>
           </div>
           <BaseSwitch :model-value="mediaOn" size="sm" @update:model-value="onMediaToggle" />
+        </div>
+      </div>
+
+      <!-- macOS：菜单栏 / Touch Bar -->
+      <div
+        v-else
+        class="rounded-2xl shadow-sm hover-accent-border border border-zinc-200 bg-white p-1.5 text-sm dark:border-zinc-800 dark:bg-zinc-900"
+      >
+        <!-- 菜单栏仅显示图标 -->
+        <div class="flex items-center justify-between gap-3 rounded-lg px-3 py-2.5 transition-colors hover:bg-zinc-50 dark:hover:bg-zinc-800/60">
+          <div class="min-w-0">
+            <p class="text-zinc-700 dark:text-zinc-200">{{ t('effects.menubarIconOnly') }}</p>
+            <p class="mt-0.5 text-xs text-zinc-400">{{ t('effects.menubarIconOnlyDesc') }}</p>
+          </div>
+          <BaseSwitch :model-value="macConfig.iconOnly" size="sm" @update:model-value="onMacIconOnly" />
+        </div>
+        <!-- 歌词宽度（135–300px，拖动即时预览） -->
+        <div
+          v-if="!macConfig.iconOnly"
+          class="mt-0.5 rounded-lg px-3 py-2.5 transition-colors hover:bg-zinc-50 dark:hover:bg-zinc-800/60"
+        >
+          <div class="flex items-center justify-between gap-3">
+            <p class="text-zinc-700 dark:text-zinc-200">{{ t('effects.menubarLyricWidth') }}</p>
+            <span class="tabular-nums text-xs text-zinc-500 dark:text-zinc-400">{{ macConfig.width }} px</span>
+          </div>
+          <div class="mt-2.5">
+            <BaseSlider
+              :model-value="macConfig.width"
+              :min="MENUBAR_WIDTH_MIN"
+              :max="MENUBAR_WIDTH_MAX"
+              :step="1"
+              @update:model-value="onMacWidth"
+            />
+          </div>
+        </div>
+        <!-- 歌词显示进度 -->
+        <div
+          v-if="!macConfig.iconOnly"
+          class="mt-0.5 flex items-center justify-between gap-3 rounded-lg px-3 py-2.5 transition-colors hover:bg-zinc-50 dark:hover:bg-zinc-800/60"
+        >
+          <div class="min-w-0">
+            <p class="text-zinc-700 dark:text-zinc-200">{{ t('effects.menubarProgress') }}</p>
+            <p class="mt-0.5 text-xs text-zinc-400">{{ t('effects.menubarProgressDesc') }}</p>
+          </div>
+          <BaseSwitch :model-value="macConfig.showProgress" size="sm" @update:model-value="onMacProgress" />
+        </div>
+        <!-- 悬停显示控制按钮 -->
+        <div
+          v-if="!macConfig.iconOnly"
+          class="mt-0.5 flex items-center justify-between gap-3 rounded-lg px-3 py-2.5 transition-colors hover:bg-zinc-50 dark:hover:bg-zinc-800/60"
+        >
+          <div class="min-w-0">
+            <p class="text-zinc-700 dark:text-zinc-200">{{ t('effects.menubarControls') }}</p>
+            <p class="mt-0.5 text-xs text-zinc-400">{{ t('effects.menubarControlsDesc') }}</p>
+          </div>
+          <BaseSwitch :model-value="macConfig.showControls" size="sm" @update:model-value="onMacControls" />
+        </div>
+        <!-- Touch Bar 歌词 -->
+        <div class="mt-0.5 flex items-center justify-between gap-3 rounded-lg px-3 py-2.5 transition-colors hover:bg-zinc-50 dark:hover:bg-zinc-800/60">
+          <div class="min-w-0">
+            <p class="text-zinc-700 dark:text-zinc-200">{{ t('effects.touchbarLyrics') }}</p>
+            <p class="mt-0.5 text-xs text-zinc-400">{{ t('effects.touchbarLyricsDesc') }}</p>
+          </div>
+          <BaseSwitch :model-value="macConfig.touchBar" size="sm" @update:model-value="onMacTouchBar" />
         </div>
       </div>
     </section>

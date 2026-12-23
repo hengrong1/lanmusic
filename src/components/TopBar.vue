@@ -22,7 +22,7 @@ import { useLibraryStore } from '@/stores/library'
 import { usePlayerStore } from '@/stores/player'
 import { api } from '@/api/commands'
 import type { Track } from '@/types'
-import { CUSTOM_WINDOW_CONTROLS } from '@/utils/platform'
+import { IS_MAC } from '@/utils/platform'
 import { isLyricOnlyHit } from '@/utils/search'
 import WindowControls from '@/components/WindowControls.vue'
 import HighlightText from '@/components/HighlightText.vue'
@@ -254,14 +254,14 @@ defineExpose({ focusSearch })
 <template>
   <!--
     自定义标题栏：
-    - 全平台无边框（macOS Overlay 保留红绿灯并浮于内容上，Windows/Linux 完全自绘）
+    - 全平台无边框：macOS 隐藏原生红绿灯，由 TrafficLights 自绘在侧栏头部 / 播放页顶栏左侧；
+      Windows/Linux 右侧自绘控制按钮（本组件内 WindowControls）
     - data-tauri-drag-region 只作用于直接命中的元素，空白处可拖拽，交互子元素不受影响
-    - macOS 红绿灯位于窗口左上角（侧栏 Logo 行上方），顶栏无需为其预留偏移；Windows/Linux 右侧自绘控制按钮
   -->
   <header
     data-tauri-drag-region
     class="app-surface-blur relative z-10 flex h-14 shrink-0 items-center gap-3 rounded-2xl bg-(--app-surface) pl-4"
-    :class="CUSTOM_WINDOW_CONTROLS ? 'pr-0' : 'pr-4'"
+    :class="IS_MAC ? 'pr-4' : 'pr-0'"
   >
     <button
       class="flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg text-zinc-500 transition hover:bg-zinc-200/70 hover:text-violet-500 dark:hover:bg-zinc-800 dark:text-zinc-400 dark:hover:text-violet-400"
@@ -471,6 +471,6 @@ defineExpose({ focusSearch })
       <Settings v-else class="h-4 w-4" />
     </button>
 
-    <WindowControls v-if="CUSTOM_WINDOW_CONTROLS" />
+    <WindowControls v-if="!IS_MAC" />
   </header>
 </template>

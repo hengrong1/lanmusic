@@ -24,8 +24,9 @@ import { useNav } from '@/composables/useNav'
 import { useSidebar } from '@/composables/useSidebar'
 import { toast } from '@/composables/useToast'
 import { confirmDialog } from '@/composables/useConfirm'
-import { IS_WIN } from '@/utils/platform'
+import { IS_MAC } from '@/utils/platform'
 import ContextMenu from '@/components/ContextMenu.vue'
+import TrafficLights from '@/components/TrafficLights.vue'
 import CoverImg from '@/components/CoverImg.vue'
 import PlaylistEditDialog from '@/components/PlaylistEditDialog.vue'
 import type { MenuItem } from '@/components/ContextMenu.vue'
@@ -256,19 +257,32 @@ function openPlaylistMenu(e: MouseEvent, p: { id: number; name: string }) {
     ref="navEl"
     class="app-surface-blur flex shrink-0 select-none flex-col overflow-hidden rounded-2xl bg-(--app-surface)"
   >
-    <!-- Logo：固定左内边距 14px，收起态（60px）恰好居中，避免随 collapsed 切换 justify 而左右闪动 -->
-    <div class="flex h-14 shrink-0 items-center gap-2 pl-3.5 pr-3" :data-tauri-drag-region="IS_WIN ? '' : undefined">
-      <img
-        :src="logo"
-        alt="LanMusic"
-        class="h-8 w-8 shrink-0 rounded-lg shadow-sm"
-        :data-tauri-drag-region="IS_WIN ? '' : undefined"
-      />
-      <span
-        v-if="showText"
-        class="sidebar-fade flex-1 text-[15px] font-bold tracking-wide text-zinc-800 dark:text-zinc-100"
-        :data-tauri-drag-region="IS_WIN ? '' : undefined"
-      >LanMusic</span>
+    <!-- Logo：固定左内边距 14px，收起态（60px）恰好居中，避免随 collapsed 切换 justify 而左右闪动。
+         macOS：红绿灯自绘在本行最左（原生红绿灯已隐藏），收起态 60px 放不下红绿灯 + Logo，只保留红绿灯；
+         内边距随 collapsed 与宽度动画同步过渡（14px → 4px），红绿灯平滑左移不裁切 -->
+    <div
+      class="flex h-14 shrink-0 items-center gap-2 pr-3"
+      :class="[
+        IS_MAC && 'transition-[padding-left] duration-300 ease-[cubic-bezier(0.65,0,0.35,1)]',
+        IS_MAC && collapsed ? 'pl-1' : 'pl-3.5',
+      ]"
+      data-tauri-drag-region
+    >
+      <TrafficLights v-if="IS_MAC" />
+      <template v-if="!IS_MAC || showText">
+        <img
+          :src="logo"
+          alt="LanMusic"
+          class="h-8 w-8 shrink-0 rounded-lg shadow-sm"
+          :class="IS_MAC && 'sidebar-fade'"
+          data-tauri-drag-region
+        />
+        <span
+          v-if="showText"
+          class="sidebar-fade flex-1 text-[15px] font-bold tracking-wide text-zinc-800 dark:text-zinc-100"
+          data-tauri-drag-region
+        >LanMusic</span>
+      </template>
     </div>
 
     <div class="px-3">

@@ -38,6 +38,7 @@ import { useDesktopLyrics } from '@/composables/useDesktopLyrics'
 import { isFocusModeEnabled } from '@/composables/useFocusMode'
 import { hideTooltip } from '@/directives/tooltip'
 import { useTrayMenu } from '@/composables/useTrayMenu'
+import { useMacMenuBar } from '@/composables/useMacMenuBar'
 import { useSettingsJump } from '@/composables/useSettingsJump'
 import { useSettingsDialog } from '@/composables/useSettingsDialog'
 import { useMvPlayer } from '@/composables/useMvPlayer'
@@ -114,6 +115,8 @@ useDesktopLyrics()
 useThemeColor()
 // 系统托盘菜单：向 tray 弹窗同步播放状态并处理其系统级指令
 useTrayMenu()
+// macOS 菜单栏歌词 / Touch Bar 歌词：向 Rust 推送配置、当前歌词行与播放进度
+useMacMenuBar()
 // 桌面歌词浮窗「设置」按钮：跨窗口跳转设置页对应分区（主窗口监听 app:open-settings）
 useSettingsJump()
 

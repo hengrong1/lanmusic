@@ -5,7 +5,7 @@
 > 产品设计文档见 [docs/产品设计文档.md](docs/产品设计文档.md)。
 > 当前进度：**本地播放闭环 / 歌单 / 歌词 / 最近播放 / 托盘 / WebDAV 源已完成**，应用已进入稳定维护阶段。
 >
-> 主要能力：本地与 WebDAV 音乐库、歌词（外挂 .lrc / 内嵌）、歌单、文件夹视图、最近播放、均衡器与音量归一化、播放倍速与淡入淡出、睡眠定时器、系统级「正在播放」（SMTC / Now Playing / MPRIS）与全局媒体键、专注模式、桌面歌词浮窗、封面缓存、Windows 任务栏缩略图控制、系统托盘、应用内更新（GitHub Releases）。
+> 主要能力：本地与 WebDAV 音乐库、歌词（外挂 .lrc / 内嵌）、歌单、文件夹视图、最近播放、均衡器与音量归一化、播放倍速与淡入淡出、睡眠定时器、系统级「正在播放」（SMTC / Now Playing / MPRIS）与全局媒体键、macOS 菜单栏歌词与 Touch Bar 歌词、专注模式、桌面歌词浮窗、封面缓存、Windows 任务栏缩略图控制、系统托盘、应用内更新（GitHub Releases）。
 
 ## 界面预览
 
@@ -65,7 +65,7 @@
 - **均衡器 / 音效**：10 段图形均衡器（31Hz–16kHz，BiquadFilter peaking，每段 ±24dB），频率轴带 Hz / kHz 单位标注，滑块下方垫一条**实时连接各频段增益点的频率响应曲线**（拖动微调或套用预设时跟随），内置 8 组预设（平直 / 摇滚 / 流行 / 古典 / 爵士 / 低音增强 / 人声 / 高音增强），也可在预设基础上逐段拖动微调；**默认关闭**（键不存在即关，仅显式存开为启用），开关与增益持久化到 `lm.eq`；增益变化用 `setTargetAtTime` 约 30ms 平滑过渡，调节时不爆音。设置 → 音效（播放页顶栏有均衡器快捷按钮直达）
 - **音量归一化（ReplayGain）**：读取曲目内嵌的 ReplayGain 标签（`REPLAYGAIN_TRACK_GAIN` / `_TRACK_PEAK`，Rust 侧 `lofty` 解析）在共享音频图的归一化节点上叠加修正增益，让不同专辑/曲目响度拉齐；**无标签的曲目在切歌后自动后台分析**（停留 ≥1s 才启动，串行单任务、快速连切不为路过的歌白跑；完成后落库并即时拉齐播放音量），也可在设置 → 音效点「分析当前曲目」立即触发。分析用 Web Audio 解码音频前缀（时长已知时最长取前 300s，降采样 24kHz）统计 RMS 与峰值，按目标 RMS −18 dBFS 并保留峰值余量算出增益后落库（`tracks.rg_track_gain` / `rg_track_peak`）；增益限制在 ±24dB，避免削波。**默认关闭**（`lm.normOn`，仅显式 `'1'` 为开），开关与切歌即时生效
 - **睡眠定时器**：设置 → 音效可选 15 / 30 / 45 / 60 分钟后停止，或「播完当前曲目后停止」；到时（或曲目结束）走与手动暂停一致的淡出后暂停，并 toast 提示；剩余时间只存内存（重启不保留），所选模式存 `lm.sleepTimerMode`
-- **系统级「正在播放」**：Windows SMTC / macOS Now Playing / Linux MPRIS（Rust 侧用 [souvlaki](https://crates.io/crates/souvlaki)）。系统媒体浮层（Windows 音量条上方控件、macOS 控制中心、Linux 桌面环境）与锁屏显示当前歌曲、封面与进度，并可播放控制、拖进度、快进快退；`Raise` 事件唤起主窗口。前端切歌 / 播放暂停 / seek 与 1Hz 心跳把元数据与进度推给 Rust（`now_playing_set` / `now_playing_state`），系统按钮回调统一以 `media-control` 事件回给播放器。封面用缓存 `covers/{albumId}.jpg`：命中直接随首推带上；未命中先推**应用图标占位**（souvlaki 不带封面时不清系统侧缩略图，上一首的封面会一直挂着）、后台提取，300ms 内完成改推真封面，超时（远程 WebDAV 常见）提取完且仍是当前曲目时补推（切歌后到期的补推按 album_id 校验自动丢弃）；确认无封面（`.none` 哨兵）保持占位。URL 三平台统一 `file://` + 路径原样拼接。设置 → 音效可开关（`lm.nowPlaying`，**默认开启**，存 `'0'` 为关），重新开启会恢复上次的曲目显示。Windows 侧两个关键取舍：暂停这类纯状态切换只发 `SetPlaybackStatus`、不连带时间轴（对齐 Chromium，规避 Win11 浮层在 Paused 批次中丢元数据的怪癖）；WebView2 自带的媒体会话服务已禁用（`lib.rs::WEBVIEW2_BROWSER_ARGS`）——`<audio>` 会在 SMTC 注册一个空元数据的「幽灵会话」（紧凑卡片），应用一暂停它就顶掉真正的卡片，可用 `cargo run --example smtc_probe` 枚举系统会话诊断
+- **系统级「正在播放」**：Windows SMTC / Linux MPRIS（Rust 侧用 [souvlaki](https://crates.io/crates/souvlaki)）；**macOS 不启用**（系统 Now Playing 会在播放时占据 Touch Bar 显示媒体进度条、盖住歌词栏，且其设置项只在 Windows 显示；macOS 的系统集成改由菜单栏歌词 / Touch Bar 歌词承担）。系统媒体浮层（Windows 音量条上方控件、macOS 控制中心、Linux 桌面环境）与锁屏显示当前歌曲、封面与进度，并可播放控制、拖进度、快进快退；`Raise` 事件唤起主窗口。前端切歌 / 播放暂停 / seek 与 1Hz 心跳把元数据与进度推给 Rust（`now_playing_set` / `now_playing_state`），系统按钮回调统一以 `media-control` 事件回给播放器。封面用缓存 `covers/{albumId}.jpg`：命中直接随首推带上；未命中先推**应用图标占位**（souvlaki 不带封面时不清系统侧缩略图，上一首的封面会一直挂着）、后台提取，300ms 内完成改推真封面，超时（远程 WebDAV 常见）提取完且仍是当前曲目时补推（切歌后到期的补推按 album_id 校验自动丢弃）；确认无封面（`.none` 哨兵）保持占位。URL 三平台统一 `file://` + 路径原样拼接。设置 → 音效可开关（`lm.nowPlaying`，**默认开启**，存 `'0'` 为关），重新开启会恢复上次的曲目显示。Windows 侧两个关键取舍：暂停这类纯状态切换只发 `SetPlaybackStatus`、不连带时间轴（对齐 Chromium，规避 Win11 浮层在 Paused 批次中丢元数据的怪癖）；WebView2 自带的媒体会话服务已禁用（`lib.rs::WEBVIEW2_BROWSER_ARGS`）——`<audio>` 会在 SMTC 注册一个空元数据的「幽灵会话」（紧凑卡片），应用一暂停它就顶掉真正的卡片，可用 `cargo run --example smtc_probe` 枚举系统会话诊断
 - **全局媒体键（备选）**：把键盘/耳机媒体键注册为常驻系统热键（`global-shortcut`，仅 Windows 生效，`lm.mediaControls` **默认关闭**）。与上面的「系统正在播放」**互斥**（面板开其一会自动关另一个，带 toast 说明）：热键即使应用空闲也会占用媒体键，SMTC 只在自己是当前媒体会话时收键，后者语义更对，仅作 SMTC 不可用时的兜底
 - **队列另存为歌单**：队列面板「保存」按钮，把当前队列整体保存为新歌单（按保存时间命名）并跳转
 - **下一首播放**：右键菜单把曲目排到当前曲目之后；**队列里已有这首时不再新增条目**——已在队列其它位置则挪到下一首，本来就是下一首（或就是当前播放的这首）只给提示，连点不会出现重复条目
@@ -77,6 +77,7 @@
 - **应用内更新**（自研，基于 GitHub Releases）：启动时静默检查最新 Release（读 `releases.atom` feed，**不受 GitHub API 限流影响**），发现新版本弹出说明；**更新说明按富文本渲染**（GitHub 把 Release 的 Markdown 渲染为 HTML，Rust 侧净化后经 `notesHtml` 传前端 `v-html` 展示，样式见 `style.css` 的 `.release-notes`，无 HTML 时回退纯文本）；**应用内下载安装包**（带进度，Rust 侧流式下载）→ **SHA-256 校验** → 「安装并重启」静默安装并自动拉起新版。手动检查入口在设置 → 关于；检查更新时若探测不到约定的安装包资产（CI 草稿期或资产缺失，`releases.atom` 连草稿也会列出），视为发布未完成、不提示更新。临时目录中同名且校验一致的安装包会直接复用（跳过重复下载）；启动时自动清理**旧于当前版本**的临时安装包（升级残留）。Windows 安装包为 Inno Setup（`installer/`），macOS 为 dmg
 - **阻止系统休眠**：播放歌曲期间保持系统与屏幕常亮（默认开启），暂停/停止后自动恢复；Windows 走 `SetThreadExecutionState`，其他平台尝试 Web Wake Lock
 - **系统托盘**：点击托盘图标弹出悬浮菜单（圆角玻璃卡片）——顶部显示当前歌曲封面+歌名/歌手，控制栏提供上一首/播放暂停/下一首/喜欢，底部为桌面歌词开关/设置/退出；失焦自动收起
+- **macOS 菜单栏歌词 / Touch Bar 歌词**（仅 macOS，设置 → 音频）：原生 AppKit 自绘独立 `NSStatusItem`（`src-tauri/src/macos_menubar.rs`）。「菜单栏仅显示图标」开启时隐藏自绘状态栏项、沿用 Tauri 托盘图标；关闭后显示「应用图标 + 当前歌词单行（超宽省略号截断，逐字歌词按当前播放进度做逐字染色）+ 底部 2pt 进度条」，宽度可在 135–300px 调节，鼠标移入歌词区切换为「上一首 / 播放暂停 / 下一首」三键（宽度三等分命中，点击经 `media-control` 事件驱动播放器；移出恢复歌词），非控制态左键唤起主窗口、右键 / 中键弹出托盘菜单；悬停控制态下底部进度条保留显示。同一套状态还驱动 Touch Bar 歌词项（居中的单行当前歌词，可开关）：用 `NSTouchBar presentSystemModalTouchBar:placement:systemTrayItemIdentifier:` + `DFRFoundation`（Pock/BTT 同款私有接口，运行时 dlopen 查找、缺失静默降级）以**系统模态**方式常驻——普通窗口级 `NSTouchBar` 在播放时会被 WKWebView 自己登记的 Now Playing 媒体条（进度条）顶掉。逐字歌词（QRC / A2 / 多标签逐字）在菜单栏与 Touch Bar 上按词时间轴逐字染色：前端 `useMacMenuBar.ts` 推送当前行 `words` 与歌词轴时钟锚点 `lyricMs`（切歌 / 换行 / 播放状态 / 倍速 / 进度变化即时推送，1Hz 心跳校准），Rust 侧播放中用 30fps 定时器本地插值重绘（未唱 40% 不透明度、已唱实白；超宽先省略号截断），行级歌词保持整行纯文本；设置存 `lm.macMenuBar`。
 - **侧栏**：可收起/展开（GSAP 宽度动画 + 文字淡入淡出 + 图标尺寸过渡），歌单显示封面缩略图
 - **专注模式**：播放页播放中，鼠标 5 秒无操作自动隐藏顶栏与播放条（移动鼠标即恢复）；装扮面板 / 播放队列展开、暂停时不触发；树状频谱属于视觉元素不随播放条隐藏，专注时滑到窗口下缘继续显示
 - **播放页布局**：装扮面板二选一，持久化到 `lm.npStyle`——经典（左方形封面 + 右居中歌词）/ 上下（封面居上 + 歌词居下，窄窗口自动更从容）；圆形粒子频谱激活时封面转圆；封面恒为正方形（边长 = min(容器宽, 容器高, 上限)，实测自适应）
@@ -218,6 +219,7 @@ src-tauri/                 # Rust 后端
     ├── global_shortcuts.rs # 应用内全局快捷键注册（设置页可配置）
     ├── media_controls.rs  # 全局媒体键（Windows，备选）：MediaPlayPause/TrackNext/TrackPrev/Stop → media-control 事件
     ├── now_playing.rs     # 系统级「正在播放」：souvlaki 封装（SMTC/Now Playing/MPRIS），元数据/进度推送 + 按钮事件回传
+    ├── macos_menubar.rs   # macOS 菜单栏歌词状态栏项（原生自绘：图标/歌词/进度条/悬停控制）+ 主窗口 Touch Bar 歌词
     └── state.rs           # AppState（DB 连接、扫描去重、共享句柄等）
 ```
 
@@ -247,7 +249,7 @@ src-tauri/                 # Rust 后端
 ### 核心机制
 
 - **音频流**：前端 `<audio>` 的 src 指向自定义协议；Rust 侧按来源类型路由——本地直接读文件流，WebDAV 经代理转发并附带 Basic 认证，凭证不出进程。Range 请求统一 2MB 封顶，媒体引擎自动续传。
-- **共享音频处理图**：`createMediaElementSource` 对同一个 `<audio>` 元素**终身只能调用一次**，因此均衡器、音量归一化、频谱三个特性共用一条链（`src/composables/useAudioGraph.ts`）：`source → inputGain → 10 段 BiquadFilter → normalizeGain → analyser → destination`。三者中任一开启时才建图，无手势时推迟到首次用户交互（Autoplay 策略）；建图失败静默降级为无音效处理，不影响播放。用户音量仍由 `<audio>.volume` 在 source 前生效，与这三者互不干扰。
+- **共享音频处理图**：`createMediaElementSource` 对同一个 `<audio>` 元素**终身只能调用一次**，因此均衡器、音量归一化、频谱三个特性共用一条链（`src/composables/useAudioGraph.ts`）：`source → inputGain → 10 段 BiquadFilter → normalizeGain → analyser → destination`。三者中任一开启时才建图，无手势时推迟到首次用户交互（Autoplay 策略）；建图失败静默降级为无音效处理，不影响播放。用户音量 / 静音由共享图的 `inputGain` 承担（图未建立时回退 `<audio>.volume`）：WebKit 在 `createMediaElementSource` 后会忽略元素的 `volume` / `muted`（WebKit bug 233204，Safari 长期行为），若仍写元素音量/静音会导致应用内调音量、静音与淡入淡出无声变化，因此图就绪后将元素侧置为满音量且不静音，统一由 `inputGain` 控制；淡入淡出同样通过它驱动。
 - **扫描管线**：枚举（实时进度）→ diff（mtime/size/meta_state）→ 多线程并发解析（不持锁）→ 独立连接分批事务入库（每 100 首提交 + 进度上报）→ 删除已消失文件并清理孤儿专辑与封面缓存。
 - **封面缓存**：`covers/{album_id}.jpg`，确认无封面时写 `{id}.none` 哨兵防重复网络 I/O（但「一个字节都没拿到」的连接/读取失败不写哨兵，避免瞬时故障让封面永久缺失）；删除专辑时同步清理缓存文件，防止 SQLite rowid 复用导致「歌和封面对不上」。
 - **播放状态恢复**：队列快照（ids + index）与进度存 localStorage，启动时按 id 批量还原（分批 IN 查询），已删除曲目自动跳过。
@@ -334,7 +336,8 @@ SQLite（WAL 模式，外键开启），建表与列迁移见 `src-tauri/src/db.
 | `lm.eq` | 均衡器状态 `{enabled, preset, gains[10]}`（**默认关闭**，仅显式启用为开；预设名对应 `useAudioGraph.ts::EQ_PRESETS`） |
 | `lm.normOn` | 音量归一化（ReplayGain）开关（**默认关闭**，仅显式存 `'1'` 为开） |
 | `lm.sleepTimerMode` | 睡眠定时器上次选择（分钟数或 `endOfTrack`；仅作 UI 默认值，倒计时不跨重启保留） |
-| `lm.nowPlaying` | 系统级「正在播放」开关（**默认开启**，存 `'0'` 为关；SMTC / Now Playing / MPRIS） |
+| `lm.nowPlaying` | 系统级「正在播放」开关（**默认开启**，存 `'0'` 为关；SMTC / MPRIS，设置项仅 Windows 显示；macOS 前后端均不启用） |
+| `lm.macMenuBar` | macOS 菜单栏 / Touch Bar 歌词 `{iconOnly, width, showProgress, showControls, touchBar}`（默认 `iconOnly: true` 仅显示图标；`width` 135–300，默认 200） |
 | `lm.mediaControls` | 全局媒体键开关（**默认关闭**，仅显式存 `'1'` 为开；仅 Windows 生效；与 `lm.nowPlaying` 互斥） |
 | `lm.sort` | 曲目列表排序 |
 | `lm.skin` | 频谱皮肤 `{on, style: particles\|tree}` |
@@ -402,7 +405,7 @@ SQLite（WAL 模式，外键开启），建表与列迁移见 `src-tauri/src/db.
 - 后端日志：业务代码用 `log::info!/warn!/error!`（插件初始化见 `lib.rs`）；新增关键路径（扫描/播放/迁移/凭证）请同步补日志，别用 `println!`（release 版没有控制台，等于没打）。panic 有全局钩子兜底落日志（`lib.rs` setup 开头），不用为单个 expect 手动处理
 - 前端错误：`main.ts` 的 `installErrorGuard`（渲染错误/unhandledrejection）与 boot 兜底已自动经 `api.frontendLog` 转发到日志文件，无需手动打点；新代码里需要主动落日志时用 `api.frontendLog`，必须 `catch(() => {})` 吞掉转发失败，防止错误风暴
 
-**窗口平台差异**：macOS 保留原生红绿灯（透明标题栏）；Windows/Linux 无边框，由前端 `WindowControls` 自绘。自定义协议 URL 形态不同（`music://track/1` vs `http://music.localhost/track/1`），前端统一走 `api/scheme.ts`，不要手拼。
+**窗口平台差异**：全平台自定义标题栏。macOS 保留系统窗口框架（圆角/阴影/边缘缩放/双击标题栏缩放），标题栏用 `Overlay` + 隐藏标题（内容铺满整个窗口，系统标题栏不再占位显示），原生红绿灯在 Rust 侧隐藏，由前端 `TrafficLights` 在左上角（侧栏头部 / 播放页顶栏 / 引导页）自绘红黄绿圆点；Windows/Linux 无边框，由前端 `WindowControls` 在顶栏右侧自绘。自定义协议 URL 形态不同（`music://track/1` vs `http://music.localhost/track/1`），前端统一走 `api/scheme.ts`，不要手拼。
 
 ## 故障排查
 
@@ -428,7 +431,7 @@ SQLite（WAL 模式，外键开启），建表与列迁移见 `src-tauri/src/db.
 - WebDAV 源无法目录监听（远端文件系统变化对本机不可见），需手动「重新扫描」
 - WebDAV 曲目没有 MV：同名视频文件的检测与播放入口目前只对本地来源生效
 - 安装包未做 OS 代码签名，Windows 首次运行 SmartScreen 提示属正常现象
-- 系统级「正在播放」由 souvlaki 承担（Windows SMTC / macOS Now Playing / Linux MPRIS，默认开启）；全局媒体键热键仅 Windows 生效且与其互斥，仅作 SMTC 不可用时的兜底。souvlaki 的 Windows 后端需独立编译一份 `windows 0.44`（与 Tauri 的 `windows 0.61` 并存，编译时间略增）。其余播放控制仍由应用内快捷键、托盘菜单与 Windows 任务栏缩略图按钮承担
+- 系统级「正在播放」由 souvlaki 承担（Windows SMTC / Linux MPRIS，默认开启；macOS 不启用，由原生的菜单栏 / Touch Bar 歌词接管）；全局媒体键热键仅 Windows 生效且与其互斥，仅作 SMTC 不可用时的兜底。souvlaki 的 Windows 后端需独立编译一份 `windows 0.44`（与 Tauri 的 `windows 0.61` 并存，编译时间略增）。其余播放控制仍由应用内快捷键、托盘菜单与 Windows 任务栏缩略图按钮承担
 - Windows SMTC 浮层的**应用名**由系统按 AUMID 解析（`SetCurrentProcessExplicitAppUserModelID` + 开始菜单快捷方式的 `AppUserModelID` 属性，见 `lib.rs::ensure_app_user_model_id` 与安装脚本 `[Icons]`）：**安装版**显示「LanMusic」与应用图标；开发模式 / 直接运行 exe 没有快捷方式可匹配，显示「未知应用」属正常（系统限制，应用名无 API 可直接设置）。注册表 `HKCU\...\AppUserModelId` 的 DisplayName 只服务 Toast 通知，SMTC 不读
 
 ## 免责声明

@@ -1,6 +1,7 @@
 import { ref, watch } from 'vue'
 import { usePlayerStore } from '@/stores/player'
 import { api } from '@/api/commands'
+import { IS_MAC } from '@/utils/platform'
 
 // 系统级「正在播放」（Windows SMTC / macOS Now Playing / Linux MPRIS）：
 // 前端把当前曲目元数据与播放状态推给 Rust（souvlaki 转成系统调用，见 now_playing.rs）。
@@ -27,6 +28,30 @@ export const nowPlayingEnabled = ref(localStorage.getItem(LS) !== '0')
 export function useNowPlaying() {
   if (started) return { enabled: nowPlayingEnabled, setEnabled: setNowPlayingEnabled }
   started = true
+  // macOS：不使用系统 Now Playing——播放时它会在 Touch Bar 显示媒体进度条并盖住歌词栏
+  // （系统媒体条优先），设置项也只在 Windows 显示；macOS 的系统集成改由菜单栏歌词 /
+  // Touch Bar 歌词承担（见 macos_menubar.rs / useMacMenuBar.ts）。
+  // 另外 WKWebView 自身会在 <audio> 播放时向系统登记 Media Session（同样占用 Touch Bar），
+  // 这里主动清空页面 Media Session 的元数据与播放状态来抑制它（API 不存在时为空操作）。
+  if (IS_MAC) {
+    const player = usePlayerStore()
+    const clearMediaSession = () => {
+      const ms = (navigator as Navigator & { mediaSession?: MediaSession }).mediaSession
+      if (!ms) return
+      try {
+        ms.metadata = null
+        ms.playbackState = 'none'
+      } catch {
+        /* ignore */
+      }
+    }
+    watch([() => player.current, () => player.playing], clearMediaSession, { immediate: true })
+    // 播放开始时 WebKit 可能重新接管，播放中低频重申一次
+    window.setInterval(() => {
+      if (player.playing) clearMediaSession()
+    }, 1000)
+    return { enabled: nowPlayingEnabled, setEnabled: setNowPlayingEnabled }
+  }
 
   const player = usePlayerStore()
 
@@ -111,6 +136,7 @@ export async function setNowPlayingEnabled(v: boolean) {
   } catch {
     /* ignore */
   }
+  if (IS_MAC) return
   try {
     await api.nowPlayingEnable(v)
   } catch {

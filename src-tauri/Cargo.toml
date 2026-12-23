@@ -83,7 +83,20 @@ windows = { version = "0.62", features = [
 # （DirectWrite 与 Win32_Foundation 等共用上方同一份 windows crate 依赖）
 
 [target."cfg(target_os = \"macos\")".dependencies]
-objc2-app-kit = { version = "0.3.2", features = ["NSColor", "NSWindow", "objc2-core-foundation"] }
+# NSButton/NSControl/NSView：standardWindowButton 隐藏原生红绿灯（见 lib.rs，改用前端自绘）
+# 其余 feature：菜单栏歌词 / Touch Bar 原生自绘（见 macos_menubar.rs）
+objc2-app-kit = { version = "0.3.2", features = [
+    "NSColor", "NSWindow", "NSButton", "NSControl", "NSView", "objc2-core-foundation",
+    "NSBezierPath", "NSEvent", "NSFont", "NSFontDescriptor", "NSGraphics", "NSImage",
+    "NSParagraphStyle", "NSStatusBar", "NSStatusItem", "NSStatusBarButton",
+    "NSText", "NSTextField", "NSTouchBar", "NSTouchBarItem", "NSCustomTouchBarItem", "NSTrackingArea", "NSImageView",
+    # 逐字染色：富文本绘制 + 裁剪（NSAttributedString / NSStringDrawing / NSGraphicsContext）
+    "NSAttributedString", "NSStringDrawing", "NSGraphicsContext",
+] }
+# 自定义 AppKit 视图 / Touch Bar 委托（define_class! 与几何 / 字符串 / 数据桥接）
+objc2 = "0.6.4"
+objc2-core-foundation = "0.3.2"
+objc2-foundation = { version = "0.3.2", features = ["NSData", "NSString", "NSArray", "NSObject", "NSGeometry", "NSAttributedString", "NSRange", "NSTimer", "NSDate"] }
 # macOS WKWebView 不支持 Ogg(Vorbis) 解码：播放前在 Rust 侧转码为 WAV（见 transcode.rs）。
 # 注意 symphonia 0.5 尚未发布 Opus 解码器，Opus-in-Ogg 暂不支持（失败时降级原样供流）
 symphonia = { version = "0.5", default-features = false, features = ["ogg", "vorbis"] }

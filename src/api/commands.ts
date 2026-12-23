@@ -30,8 +30,32 @@ import type {
   TrackQuery,
 } from '@/types'
 
-export const api = {
-  // 来源管理
+/** macOS 菜单栏歌词 / Touch Bar 歌词同步载荷（字段与 macos_menubar.rs::Payload 对应） */
+export interface MacMenuBarPayload {
+  iconOnly: boolean
+  width: number
+  showProgress: boolean
+  showControls: boolean
+  touchBar: boolean
+  /** 当前歌词行（空串 → 回退歌名 / LanMusic） */
+  text: string
+  title: string
+  artist: string
+  playing: boolean
+  /** 是否正在真正推进（播放且未缓冲）：逐字染色按本地时钟插值 */
+  running: boolean
+  /** 播放速率（倍速） */
+  rate: number
+  positionMs: number
+  durationMs: number
+  /** 歌词轴时钟（毫秒，含歌词偏移；与 words 时间基准一致） */
+  lyricMs: number
+  /** 当前行逐字时间轴（空数组 = 行级歌词，整行纯文本） */
+  words: { word: string; startTime: number; endTime: number }[]
+  hasTrack: boolean
+}
+
+export const api = {  // 来源管理
   addLocalSource: (path: string) => invoke<Source>('add_local_source', { path }),
   listSources: () => invoke<Source[]>('list_sources'),
   removeSource: (id: number) => invoke<void>('remove_source', { id }),
@@ -151,6 +175,9 @@ export const api = {
   nowPlayingState: (playing: boolean, positionMs: number) =>
     invoke<void>('now_playing_state', { playing, positionMs }),
   nowPlayingEnable: (enabled: boolean) => invoke<void>('now_playing_enable', { enabled }),
+  // macOS 菜单栏歌词 / Touch Bar 歌词（原生自绘，见 macos_menubar.rs；其他平台为空操作）
+  macMenuBarUpdate: (payload: MacMenuBarPayload) =>
+    invoke<void>('mac_menubar_update', { payload }),
 
   // 全局快捷键（Rust 侧注册系统热键；触发后经 global-shortcut 事件分发，见 useShortcuts.ts）
   /** 整体替换注册（先注销旧注册）；任一组合被其他程序占用则整体失败并返回错误 */

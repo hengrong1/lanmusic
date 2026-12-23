@@ -7,9 +7,10 @@ import { usePlayerStore } from '@/stores/player'
 import { useAmbient } from '@/composables/useAmbient'
 import { useNowPlayingStyle } from '@/composables/useNowPlayingStyle'
 import { openSettingsDialog } from '@/composables/useSettingsDialog'
-import { CUSTOM_WINDOW_CONTROLS, IS_MAC } from '@/utils/platform'
+import { IS_MAC } from '@/utils/platform'
 import { useI18n } from 'vue-i18n'
 import WindowControls from '@/components/WindowControls.vue'
+import TrafficLights from '@/components/TrafficLights.vue'
 import NpSideLayout from '@/components/NpSideLayout.vue'
 import NpStackedLayout from '@/components/NpStackedLayout.vue'
 
@@ -56,17 +57,19 @@ const stage = computed(() => (npStyle.value === 'stacked' ? NpStackedLayout : Np
     <header
       ref="headerEl"
       data-tauri-drag-region
-      class="np-fade flex h-14 shrink-0 items-center justify-between"
-      :class="IS_MAC ? 'pl-[76px] pr-4' : 'pl-4 pr-0'"
+      class="np-fade flex h-14 shrink-0 items-center justify-between pl-4 pr-0"
     >
-      <!-- 左：收起播放页；右：均衡器设置快捷钮 + 窗口控制（均衡器在最小化左边，其余空白仍为拖拽区） -->
-      <button
-        class="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg text-white/70 transition hover:bg-white/10 hover:text-white"
-        v-tooltip="collapseTip"
-        @click="emit('close')"
-      >
-        <ChevronDown class="h-5 w-5" />
-      </button>
+      <!-- 左：macOS 自绘红绿灯 + 收起播放页；右：均衡器快捷钮 + Windows/Linux 窗口控制（其余空白仍为拖拽区） -->
+      <div class="flex h-full items-center gap-1">
+        <TrafficLights v-if="IS_MAC" />
+        <button
+          class="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg text-white/70 transition hover:bg-white/10 hover:text-white"
+          v-tooltip="collapseTip"
+          @click="emit('close')"
+        >
+          <ChevronDown class="h-5 w-5" />
+        </button>
+      </div>
       <div class="flex h-full items-center gap-1">
         <button
           class="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg text-white/70 transition hover:bg-white/10 hover:text-white"
@@ -75,7 +78,7 @@ const stage = computed(() => (npStyle.value === 'stacked' ? NpStackedLayout : Np
         >
           <Tuning class="h-5 w-5" />
         </button>
-        <WindowControls v-if="CUSTOM_WINDOW_CONTROLS" ambient />
+        <WindowControls v-if="!IS_MAC" ambient />
       </div>
     </header>
 

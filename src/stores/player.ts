@@ -21,7 +21,12 @@ import { insertNextAfter } from '@/utils/queue'
 import type { QrcLine } from '@/types'
 import { applyPowerGuard } from '@/composables/usePowerGuard'
 import { consumeSleepStop } from '@/composables/useSleepTimer'
-import { setNormalizeGain, normEnabled } from '@/composables/useAudioGraph'
+import {
+  setNormalizeGain,
+  normEnabled,
+  setOutputVolume,
+  hasAudioGraph,
+} from '@/composables/useAudioGraph'
 import { analyzeTrackLoudness } from '@/composables/useLoudness'
 import { errorText } from '@/i18n/error'
 
@@ -253,8 +258,23 @@ export const usePlayerStore = defineStore('player', () => {
   const current = computed<Track | null>(() => queue.value[index.value] ?? null)
 
   // ---------- audio 事件收口 ----------
-  audio.volume = muted.value ? 0 : volume.value
-  audio.muted = muted.value
+  // 实际输出的时间线音量（未乘静音）：无 WebAudio 图时写 audio.volume/audio.muted；
+  // WebKit 在 createMediaElementSource 后会忽略元素音量（WebKit bug 233204），
+  // 图存在时改由共享图的 inputGain 承担（见 useAudioGraph::setOutputVolume）
+  let timelineVolume = volume.value
+  function applyOutput() {
+    const v = Math.min(1, Math.max(0, Number.isFinite(timelineVolume) ? timelineVolume : 0))
+    // 无图时只记录待应用值；建图瞬间由 ensureGraph 落到 inputGain
+    setOutputVolume(muted.value ? 0 : v)
+    if (hasAudioGraph()) {
+      audio.volume = 1
+      audio.muted = false
+    } else {
+      audio.volume = v
+      audio.muted = muted.value
+    }
+  }
+  applyOutput()
   // 倍速：换源加载新 src 时 playbackRate 会重置，defaultPlaybackRate 保证新歌延续倍速
   audio.playbackRate = rate.value
   audio.defaultPlaybackRate = rate.value
@@ -315,7 +335,7 @@ export const usePlayerStore = defineStore('player', () => {
   /** 淡出用途（仅 fadeDir==='out' 时有意义）：'pause'=暂停/播完即停——toggle
    * 连点第二下可取消挂起的暂停续播；'switch'=换歌——toggle 视作暂停请求 */
   let fadeOutKind: 'pause' | 'switch' | null = null
-  /** 淡入淡出期间禁止 watch(volume) 直接写 audio.volume（避免与逐帧渐变打架） */
+  /** 淡入淡出期间禁止 watch(volume) 直接接管输出音量（避免与逐帧渐变打架） */
   let suppressVolSync = false
   function cancelFade() {
     if (fadeRaf) clearInterval(fadeRaf)
@@ -332,12 +352,13 @@ export const usePlayerStore = defineStore('player', () => {
     // 800ms 的淡入会拖到几十秒，期间音量贴 0 ≈ 无声——用户会以为「播放没反应」。
     // 后台听不见过渡，直接到位（前台行为不变）。
     if (!fadeEnabled() || document.hidden) {
-      audio.volume = volume.value
+      timelineVolume = volume.value
+      applyOutput()
       return
     }
     const seq = ++fadeSeq
     fadeDir = 'in'
-    const from = audio.volume
+    const from = timelineVolume
     const to = volume.value
     const start = performance.now()
     suppressVolSync = true
@@ -345,12 +366,14 @@ export const usePlayerStore = defineStore('player', () => {
     const step = () => {
       if (fadeSeq !== seq) return
       const t = Math.min(1, (performance.now() - start) / FADE_IN_MS)
-      audio.volume = from + (to - from) * t
+      timelineVolume = from + (to - from) * t
+      applyOutput()
       if (t < 1) return
       clearInterval(fadeRaf)
       fadeRaf = 0
       suppressVolSync = false
-      audio.volume = volume.value // 结束校正：若过程中用户调了音量则落在最新值
+      timelineVolume = volume.value // 结束校正：若过程中用户调了音量则落在最新值
+      applyOutput()
     }
     step()
     fadeRaf = setInterval(step, 16)
@@ -361,8 +384,9 @@ export const usePlayerStore = defineStore('player', () => {
     // 后台窗口直达（原因同 fadeIn）：睡眠定时器挂机触发时尤其重要，
     // 别让 600ms 的动画在强节流下把暂停拖到几十秒之后
     if (!fadeEnabled() || audio.paused || document.hidden) {
-      cancelFade() // 有残留动画（如后台窗口里打断淡入）一并停掉，别让旧帧继续写音量
-      audio.volume = 0
+      cancelFade() // 有残留动画（如后台窗口里打断淡入）一并停掉，别让旧帧继续接管音量
+      timelineVolume = 0
+      applyOutput()
       cb?.()
       return
     }
@@ -370,20 +394,22 @@ export const usePlayerStore = defineStore('player', () => {
     const seq = ++fadeSeq
     fadeDir = 'out'
     fadeOutKind = kind
-    const from = audio.volume
+    const from = timelineVolume
     const start = performance.now()
     suppressVolSync = true
     const step = () => {
       if (fadeSeq !== seq) return
       const t = Math.min(1, (performance.now() - start) / FADE_OUT_MS)
-      audio.volume = from * (1 - t)
+      timelineVolume = from * (1 - t)
+      applyOutput()
       if (t < 1) return
       clearInterval(fadeRaf)
       fadeRaf = 0
       suppressVolSync = false
       fadeDir = null
       fadeOutKind = null
-      audio.volume = 0
+      timelineVolume = 0
+      applyOutput()
       cb?.()
     }
     step()
@@ -394,7 +420,8 @@ export const usePlayerStore = defineStore('player', () => {
     localStorage.setItem('lm.fade', v ? '1' : '0')
     if (!v) {
       cancelFade()
-      audio.volume = volume.value
+      timelineVolume = volume.value
+      applyOutput()
     }
   }
 
@@ -532,7 +559,8 @@ export const usePlayerStore = defineStore('player', () => {
       // 用户手动选择在 playAt/playList 清）
       void loadLyrics(t)
       if (autoplay) {
-        audio.volume = 0 // 淡入起点
+        timelineVolume = 0 // 淡入起点
+        applyOutput()
         requestPlay()
         api.reportPlay(t.id).catch(() => {})
         fadeIn()
@@ -591,7 +619,8 @@ export const usePlayerStore = defineStore('player', () => {
     }
     if (audio.paused) {
       cancelFade()
-      audio.volume = 0 // 淡入起点
+      timelineVolume = 0 // 淡入起点
+      applyOutput()
       requestPlay()
       fadeIn()
       return
@@ -769,12 +798,15 @@ export const usePlayerStore = defineStore('player', () => {
 
   // ---------- 持久化 ----------
   watch(volume, (v) => {
-    if (!suppressVolSync) audio.volume = v
+    if (!suppressVolSync) {
+      timelineVolume = v
+      applyOutput()
+    }
     localStorage.setItem(LS.volume, String(v))
   })
-  watch(muted, (m) => {
-    audio.muted = m
-    localStorage.setItem(LS.muted, m ? '1' : '0')
+  watch(muted, () => {
+    applyOutput()
+    localStorage.setItem(LS.muted, muted.value ? '1' : '0')
   })
   watch(mode, (m) => localStorage.setItem(LS.mode, m))
   watch(rate, (r) => {
