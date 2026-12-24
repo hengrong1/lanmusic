@@ -70,9 +70,32 @@ function blockBrowserDefaults() {
 // 仅桌面 WebView 内生效：纯 vite 浏览器调试保留原生右键/快捷键（检查元素、刷新等）
 if (IS_TAURI) blockBrowserDefaults()
 
-/** 挂载完成后移除启动闪屏（index.html 内联，避免首帧白屏） */
+/** 挂载完成后移除启动闪屏（index.html 内联，避免首帧白屏）。
+ *  - 主窗口：加 .splash-leave 淡出 0.22s 衔接主界面（纯 opacity/transform，合成器完成）；
+ *  - 歌词 / 托盘独立窗口：立即移除（挂载后马上 show，透明小窗不能盖着闪屏淡出）；
+ *  - 减弱动画（应用内开关或系统 prefers-reduced-motion）或已处于退场态：直接移除。 */
 function removeSplash() {
-  document.getElementById('splash')?.remove()
+  const splash = document.getElementById('splash')
+  if (!splash || splash.classList.contains('splash-leave')) return
+  if (winLabel !== 'main') {
+    splash.remove()
+    return
+  }
+  let reduced = false
+  try {
+    reduced =
+      localStorage.getItem('lm.reduceMotion') === '1' ||
+      document.documentElement.classList.contains('reduce-motion') ||
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  } catch {
+    /* ignore */
+  }
+  if (reduced) {
+    splash.remove()
+    return
+  }
+  splash.classList.add('splash-leave')
+  window.setTimeout(() => splash.remove(), 240)
 }
 
 /** 错误转日志的统一文本化：Error 优先带堆栈，其余 String 化 */

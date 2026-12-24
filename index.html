@@ -6,7 +6,9 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>LanMusic</title>
     <style>
-      /* 启动闪屏：JS 解析/挂载期间先上主题底色与标识，避免首帧白屏（Vue 挂载完成后由 main.ts 移除） */
+      /* 启动闪屏：JS 解析/挂载期间先上主题底色与品牌标识，避免首帧白屏（Vue 挂载完成后由 main.ts 移除）。
+         只用 transform / opacity 动画（合成器驱动、无滤镜），弱机与 reduce-motion 下也稳。
+         构图：品牌图标（含向外扩散的声波涟漪 + 呼吸光晕）+ 字标。 */
       #splash {
         position: fixed;
         inset: 0;
@@ -14,30 +16,182 @@
         display: flex;
         align-items: center;
         justify-content: center;
-        background: #09090b; /* zinc-950：默认深色主题；下方脚本按存储的主题覆盖 */
+        user-select: none;
+        background:
+          radial-gradient(620px 460px at 50% 42%, rgba(34, 211, 238, 0.09), transparent 72%),
+          #09090b;
+        transition:
+          opacity 0.22s ease,
+          transform 0.22s ease;
       }
-      #splash .mark {
-        font-size: 44px;
-        line-height: 1;
-        color: #8b5cf6;
-        animation: splash-pulse 1.2s ease-in-out infinite;
+      html:not(.dark) #splash {
+        background:
+          radial-gradient(620px 460px at 50% 42%, rgba(34, 211, 238, 0.13), transparent 72%),
+          #f4f4f5;
       }
-      @keyframes splash-pulse {
+      #splash.splash-leave {
+        opacity: 0;
+        transform: scale(1.02);
+        pointer-events: none;
+      }
+      #splash * {
+        box-sizing: border-box;
+      }
+      .splash-stage {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        animation: splash-in 0.55s cubic-bezier(0.2, 0.75, 0.25, 1) both;
+      }
+      .splash-badge {
+        position: relative;
+        display: flex;
+        width: 112px;
+        height: 112px;
+        align-items: center;
+        justify-content: center;
+      }
+      .splash-logo {
+        position: relative;
+        display: block;
+        width: 88px;
+        height: 88px;
+        border-radius: 22px;
+        box-shadow: 0 18px 42px -14px rgba(0, 0, 0, 0.7);
+        -webkit-user-drag: none;
+        animation: splash-logo 3.2s ease-in-out infinite;
+      }
+      html:not(.dark) .splash-logo {
+        box-shadow: 0 18px 40px -16px rgba(24, 24, 27, 0.32);
+      }
+      /* 呼吸光晕：静态径向渐变，只动 opacity / transform（不用 filter:blur） */
+      .splash-halo {
+        position: absolute;
+        inset: -26px;
+        border-radius: 50%;
+        background: radial-gradient(
+          closest-side,
+          rgba(34, 211, 238, 0.3),
+          rgba(139, 92, 246, 0.12) 55%,
+          transparent 76%
+        );
+        opacity: 0.65;
+        animation: splash-halo 3.2s ease-in-out infinite;
+      }
+      /* 声波涟漪：呼应图标两侧的声波弧线，两圈错开扩散 */
+      .splash-ring {
+        position: absolute;
+        inset: 6px;
+        border-radius: 50%;
+        border: 1.5px solid rgba(34, 211, 238, 0.55);
+        opacity: 0;
+        animation: splash-ring 2.4s cubic-bezier(0.2, 0.65, 0.3, 1) infinite;
+      }
+      html:not(.dark) .splash-ring {
+        border-color: rgba(6, 182, 212, 0.45);
+      }
+      .splash-ring-2 {
+        animation-delay: 1.2s;
+      }
+      .splash-title {
+        margin-top: 16px;
+        color: rgba(255, 255, 255, 0.92);
+        font: 600 19px/1.2 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+        letter-spacing: 0.16em;
+        animation: splash-rise 0.5s ease-out 0.08s both;
+      }
+      html:not(.dark) .splash-title {
+        color: rgba(24, 24, 27, 0.88);
+      }
+      @keyframes splash-in {
+        from {
+          opacity: 0;
+          transform: translateY(8px) scale(0.94);
+        }
+        to {
+          opacity: 1;
+          transform: none;
+        }
+      }
+      @keyframes splash-logo {
         0%,
         100% {
-          opacity: 0.35;
+          transform: translateY(0) scale(1);
+        }
+        50% {
+          transform: translateY(-3px) scale(1.015);
+        }
+      }
+      @keyframes splash-halo {
+        0%,
+        100% {
+          opacity: 0.45;
           transform: scale(0.94);
         }
         50% {
-          opacity: 1;
+          opacity: 0.85;
           transform: scale(1.06);
         }
+      }
+      @keyframes splash-ring {
+        0% {
+          opacity: 0;
+          transform: scale(0.86);
+        }
+        22% {
+          opacity: 0.5;
+        }
+        100% {
+          opacity: 0;
+          transform: scale(1.5);
+        }
+      }
+      @keyframes splash-rise {
+        from {
+          opacity: 0;
+          transform: translateY(6px);
+        }
+        to {
+          opacity: 1;
+          transform: none;
+        }
+      }
+      /* 减弱动画：系统「减弱动态效果」或应用内「减弱动画」开关（lm.reduceMotion=1）→ 静态呈现 */
+      @media (prefers-reduced-motion: reduce) {
+        #splash {
+          transition: none;
+        }
+        #splash * {
+          animation: none !important;
+        }
+        #splash .splash-ring {
+          display: none;
+        }
+      }
+      #splash.splash-reduced {
+        transition: none;
+      }
+      #splash.splash-reduced * {
+        animation: none !important;
+      }
+      #splash.splash-reduced .splash-ring {
+        display: none;
       }
     </style>
   </head>
   <body>
     <div id="app"></div>
-    <div id="splash"><div class="mark">&#9835;</div></div>
+    <div id="splash" role="status">
+      <div class="splash-stage">
+        <div class="splash-badge">
+          <span class="splash-halo" aria-hidden="true"></span>
+          <span class="splash-ring" aria-hidden="true"></span>
+          <span class="splash-ring splash-ring-2" aria-hidden="true"></span>
+          <img class="splash-logo" src="/favicon.png" alt="" draggable="false" />
+        </div>
+        <div class="splash-title">LanMusic</div>
+      </div>
+    </div>
     <script>
       // 尽早按存储主题上底色，并预置 dark class（与 useTheme 同规则），避免闪一下亮色
       ;(function () {
@@ -46,8 +200,11 @@
           var dark =
             m === 'dark' || (m === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches)
           if (dark) document.documentElement.classList.add('dark')
-          var s = document.getElementById('splash')
-          if (s) s.style.background = dark ? '#09090b' : '#f4f4f5'
+          // 应用内「减弱动画」：闪屏直接静态呈现（与全局 reduce-motion 独立，首帧就要生效）
+          if (localStorage.getItem('lm.reduceMotion') === '1') {
+            var s = document.getElementById('splash')
+            if (s) s.classList.add('splash-reduced')
+          }
         } catch (e) {}
       })()
     </script>
