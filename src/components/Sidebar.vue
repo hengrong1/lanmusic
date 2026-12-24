@@ -7,6 +7,7 @@ import { MicrophoneIcon as MicBold } from '@solar-icons/vue/bold/microphone'
 import { MusicNoteIcon as MusicBold } from '@solar-icons/vue/bold/music-note'
 import { VinylRecordIcon as Disc3Bold } from '@solar-icons/vue/bold/vinyl-record'
 import { Folder2Icon as Folder2Bold } from '@solar-icons/vue/bold/folder-2'
+import { GlobeIcon as GlobeBold } from '@solar-icons/vue/bold/globe'
 import { VinylRecordIcon as Disc3 } from '@solar-icons/vue/linear/vinyl-record'
 import { HeartIcon as Heart } from '@solar-icons/vue/linear/heart'
 import { HistoryIcon as History } from '@solar-icons/vue/linear/history'
@@ -14,6 +15,7 @@ import { GraphUpIcon as GraphUp } from '@solar-icons/vue/linear/graph-up'
 import { MicrophoneIcon as Mic } from '@solar-icons/vue/linear/microphone'
 import { MusicNoteIcon as Music } from '@solar-icons/vue/linear/music-note'
 import { Folder2Icon as Folder2 } from '@solar-icons/vue/linear/folder-2'
+import { GlobeIcon as Globe } from '@solar-icons/vue/linear/globe'
 import { AddIcon as Plus } from '@solar-icons/vue/linear/add'
 import { useStatsEntry } from '@/composables/useStatsEntry'
 import { useI18n } from 'vue-i18n'
@@ -161,6 +163,8 @@ const entries = computed<NavEntry[]>(() => [
   { route: { view: 'artists' }, tid: 'artists', label: t('library.artists'), icon: Mic, iconActive: MicBold, count: () => library.stats.artists },
   { route: { view: 'tracks', recent: true }, tid: 'recent', label: t('nav.recent'), icon: History, iconActive: HistoryBold },
   { route: { view: 'folder' }, tid: 'folder', label: t('nav.folder'), icon: Folder2, iconActive: Folder2Bold },
+  // 在线音乐：关键词搜索（平台公开接口元数据）+ 音源脚本取播放地址（见 stores/onlineSources.ts）
+  { route: { view: 'online' }, tid: 'online', label: t('nav.online'), icon: Globe, iconActive: GlobeBold },
   // 听歌统计入口默认隐藏（设置 → 通用可开启）；统计流水始终在记录，开关只控制入口显示
   ...(statsEnabled.value ? [{ route: { view: 'stats' as const }, tid: 'stats', label: t('nav.stats'), icon: GraphUp, iconActive: GraphUpBold }] : []),
 ])
@@ -196,6 +200,9 @@ function isActive(e: NavEntry) {
   }
   if (e.route.view === 'folder') {
     return r.view === 'folder'
+  }
+  if (e.route.view === 'online') {
+    return r.view === 'online'
   }
   if (e.route.view === 'settings') {
     return r.view === e.route.view

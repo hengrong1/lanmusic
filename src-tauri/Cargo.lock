@@ -2917,6 +2917,7 @@ dependencies = [
 name = "lanmusic"
 version = "0.5.36"
 dependencies = [
+ "base64 0.22.1",
  "encoding_rs",
  "image",
  "keyring",

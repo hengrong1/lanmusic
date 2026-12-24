@@ -14,6 +14,7 @@ mod media_controls;
 mod metadata;
 mod network;
 mod now_playing;
+mod online;
 pub mod qrc;
 mod scanner;
 mod scheme;
@@ -548,7 +549,19 @@ pub fn run() {
             commands::get_mv_url,
             commands::global_shortcut_apply,
             commands::global_shortcut_clear,
-            commands::global_shortcut_is_registered
+            commands::global_shortcut_is_registered,
+            commands::source_script_list,
+            commands::source_script_import_text,
+            commands::source_script_import_url,
+            commands::source_script_import_file,
+            commands::source_script_get_script,
+            commands::source_script_remove,
+            commands::source_script_set_enabled,
+            commands::online_search,
+            commands::online_proxy_register,
+            commands::online_proxy_release,
+            commands::online_proxy_http,
+            commands::online_download
         ])
         .run(tauri::generate_context!())
     {

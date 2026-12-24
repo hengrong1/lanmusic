@@ -3577,6 +3577,130 @@ pub fn get_mv_url(
     }))
 }
 
+// ---------------------------------------------------------------- 在线音源（洛雪协议兼容，见 online.rs）
+
+#[tauri::command]
+pub fn source_script_list(state: State<'_, AppState>) -> Result<Vec<crate::online::SourceScriptInfo>, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    Ok(crate::online::list_scripts(&conn))
+}
+
+#[tauri::command]
+pub fn source_script_import_text(
+    state: State<'_, AppState>,
+    text: String,
+) -> Result<crate::online::SourceScriptInfo, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    crate::online::import_script_text(&conn, &text, None)
+}
+
+/// 在线导入：Rust 侧拉取 URL（规避 WebView 跨域），落库并返回条目。
+/// 必须 async + spawn_blocking：同步 command 跑在主线程，网络请求会卡住整个 IPC。
+#[tauri::command]
+pub async fn source_script_import_url(
+    app: AppHandle,
+    url: String,
+) -> Result<crate::online::SourceScriptInfo, String> {
+    let app2 = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let text = crate::online::fetch_script_from_url(&url)?;
+        let state = app2.state::<AppState>();
+        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        crate::online::import_script_text(&conn, &text, Some(&url))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 本地文件导入：文件读取在 Rust 侧完成（前端无 fs 插件）
+#[tauri::command]
+pub fn source_script_import_file(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<crate::online::SourceScriptInfo, String> {
+    let text = crate::online::fetch_script_from_file(&path)?;
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    crate::online::import_script_text(&conn, &text, None)
+}
+
+#[tauri::command]
+pub fn source_script_get_script(state: State<'_, AppState>, id: i64) -> Result<String, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    crate::online::get_script_text(&conn, id).ok_or_else(|| format!("脚本不存在: {id}"))
+}
+
+#[tauri::command]
+pub fn source_script_remove(state: State<'_, AppState>, id: i64) -> Result<(), String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    if !crate::online::remove_script(&conn, id) {
+        return Err(format!("脚本不存在: {id}"));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn source_script_set_enabled(state: State<'_, AppState>, id: i64, enabled: bool) -> Result<(), String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    crate::online::set_script_enabled(&conn, id, enabled)
+}
+
+/// 聚合搜索（kw/kg/tx/wy 四平台并发，逐平台失败不影响其余）。
+/// 必须 async + spawn_blocking：网络请求不能占主线程。
+#[tauri::command]
+pub async fn online_search(
+    keyword: String,
+    platforms: Vec<String>,
+    limit: Option<usize>,
+) -> Result<crate::online::OnlineSearchOutcome, String> {
+    let limit = limit.unwrap_or(20);
+    tauri::async_runtime::spawn_blocking(move || crate::online::search_all(&keyword, &platforms, limit))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// 登记远程代理目标（脚本解析出的播放地址 / 搜索结果封面），返回 token。
+/// 前端拿 token 拼 `music://remote/{token}` / `cover://online/{token}`（见 api/scheme.ts）。
+#[tauri::command]
+pub fn online_proxy_register(url: String, headers: Vec<(String, String)>) -> Result<String, String> {
+    crate::online::register_proxy_target(url, headers)
+}
+
+/// 释放代理目标（播放结束/切歌时调用，防注册表无限增长）
+#[tauri::command]
+pub fn online_proxy_release(token: String) -> Result<(), String> {
+    crate::online::release_proxy_target(&token);
+    Ok(())
+}
+
+/// 音源脚本的网络桥：Worker 沙箱内 `lx.request` 的所有 HTTP 经此转发。
+/// 必须 async + spawn_blocking。
+#[tauri::command]
+pub async fn online_proxy_http(
+    req: crate::online::ProxyHttpRequest,
+) -> Result<crate::online::ProxyHttpResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || crate::online::bridge_http(req))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// 下载在线文件到用户选择的目录（流式落盘，进度经 `online:download-progress` 事件）。
+/// 必须 async + spawn_blocking。
+#[tauri::command]
+pub async fn online_download(
+    app: AppHandle,
+    url: String,
+    headers: Vec<(String, String)>,
+    dir: String,
+    file_name: String,
+) -> Result<String, String> {
+    let app2 = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::online::download_file(&app2, &url, &headers, &dir, &file_name)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[cfg(test)]
 mod merge_artist_tests {
     use super::merge_artist_into;

@@ -215,6 +215,22 @@ CREATE TABLE IF NOT EXISTS scan_history (
   ms INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_scan_history_at ON scan_history(at DESC);
+
+-- 在线音源脚本（兼容洛雪自定义源脚本协议，见 online.rs）：用户自行导入的
+-- 第三方脚本原文，应用不内置任何音源。update_url 为在线导入时的来源链接（用于更新）。
+CREATE TABLE IF NOT EXISTS source_scripts (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  description TEXT,
+  author TEXT,
+  version TEXT,
+  homepage TEXT,
+  update_url TEXT,
+  script TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
 "#;
 
 /// 移除记录上限：超出时按时间从旧到新裁剪

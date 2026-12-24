@@ -55,6 +55,8 @@ quick-xml = "0.42.0"
 url = "2.5.8"
 reqwest = { version = "0.13.4", default-features = false, features = ["blocking", "json", "rustls"] }
 percent-encoding = "2.3.2"
+# 在线音源：脚本网络桥响应体的二进制透传（base64 编解码，见 online.rs）
+base64 = "0.22"
 
 [target."cfg(windows)".dependencies]
 # 更新通道读系统代理（IE/WinINET 注册表设置，见 updater.rs::system_proxy）；

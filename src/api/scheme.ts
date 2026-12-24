@@ -15,3 +15,14 @@ export function coverUrl(albumId: number | null | undefined): string | null {
 export function bgUrl(file: string): string {
   return IS_WIN ? `http://bg.localhost/file/${file}` : `bg://file/${file}`
 }
+
+/// 在线音源播放流：脚本解析出的播放地址经 Rust 代理（music://remote/{token}，
+/// 见 online.rs 注册表；Range/分块行为与 WebDAV 代理一致）
+export function proxyRemoteUrl(token: string): string {
+  return IS_WIN ? `http://music.localhost/remote/${token}` : `music://remote/${token}`
+}
+
+/// 在线搜索结果封面：cover://online/{token}
+export function onlineCoverUrl(token: string): string {
+  return IS_WIN ? `http://cover.localhost/online/${token}` : `cover://online/${token}`
+}

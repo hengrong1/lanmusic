@@ -2,10 +2,12 @@ import { computed, markRaw, ref, watch } from 'vue'
 import { defineStore } from 'pinia'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import type { Track } from '@/types'
+import type { OnlineTrack, Track } from '@/types'
+import { isOnlineTrack } from '@/types'
 import { trackStreamUrl } from '@/api/scheme'
 import { api } from '@/api/commands'
 import { useLibraryStore } from '@/stores/library'
+import { useOnlineSourcesStore } from '@/stores/onlineSources'
 import { toast } from '@/composables/useToast'
 import { t as tr } from '@/i18n/translate'
 import {
@@ -535,6 +537,11 @@ export const usePlayerStore = defineStore('player', () => {
   }
 
   function load(t: Track, autoplay = true) {
+    // 在线曲目（音源脚本）：解析直链为异步路径，不接听歌统计/播放上报/曲库歌词
+    if (isOnlineTrack(t)) {
+      void loadOnline(t, autoplay)
+      return
+    }
     const doLoad = () => {
       // 换曲：结算上一首未落库的收听尾巴，并切换心跳归属
       flushListen(true)
@@ -579,6 +586,73 @@ export const usePlayerStore = defineStore('player', () => {
   /** 判断当前队列与传入列表是否为同一份（同长度、同顺序） */
   function sameQueueAs(list: Track[]): boolean {
     return queue.value.length === list.length && queue.value.every((t, i) => t.id === list[i].id)
+  }
+
+  // ---------- 在线音源播放 ----------
+  // 解析序号：快速切歌时旧直链解析回包直接丢弃（在线解析是秒级异步，用户不会等）
+  let onlineLoadSeq = 0
+  /** 当前在线曲目的代理 token：换源成功后释放上一条，防 Rust 注册表无限增长 */
+  let lastOnlineToken: string | null = null
+
+  async function loadOnline(t: OnlineTrack, autoplay = true) {
+    // 与库曲目 load 相同的清场，但不接入听歌统计（listenTrackId=0 即不计秒）
+    flushListen(true)
+    cancelAutoSkip()
+    cancelCanplayRetry()
+    listenTrackId = 0
+    listenSeconds = 0
+    playStartTick = performance.now()
+    buffering.value = true
+    position.value = 0
+    duration.value = t.duration ?? 0
+    // 在线曲目暂不支持歌词（脚本协议仅 local 源带 lyric）：清掉旧歌残留
+    lyricsLines.value = null
+    lyricsPlain.value = null
+    lyricsWordLines.value = null
+    lyricsUnsupported.value = false
+    lyricsLoading.value = false
+    lyricOffset.value = 0
+    lyricTransliteration.value = false
+    lyricTranslation.value = false
+    localStorage.setItem(LS.lastPos, '0')
+    const my = ++onlineLoadSeq
+    const stale = () => my !== onlineLoadSeq || current.value?.id !== t.id
+    const quality = localStorage.getItem('lm.onlineQuality') ?? '320k'
+    try {
+      const online = useOnlineSourcesStore()
+      const { src, token } = await online.trackSrc(t, quality)
+      if (stale()) {
+        online.releaseToken(token)
+        return
+      }
+      online.releaseToken(lastOnlineToken)
+      lastOnlineToken = token
+      // 归一化增益清零：在线曲目无 ReplayGain 数据
+      setNormalizeGain(0, null, true)
+      audio.src = src
+      if (autoplay) {
+        timelineVolume = 0
+        applyOutput()
+        requestPlay()
+        fadeIn()
+      }
+    } catch (err) {
+      if (stale()) return
+      // 解析失败（脚本报错/无可用源/超时）：与 audio error 同一套兜底（提示 + 连续失败熔断）
+      api.frontendLog('warn', `[online] 解析播放地址失败 ${t.platform}/${t.songmid}: ${err instanceof Error ? err.message : String(err)}`).catch(() => {})
+      resetPlaybackState()
+      toast(tr('toast.playFailed', { title: t.title }), 'error')
+      errorStreak++
+      if (errorStreak < MAX_AUTO_SKIP) {
+        autoSkipTimer = setTimeout(() => {
+          autoSkipTimer = null
+          next(true)
+        }, 400)
+      } else {
+        toast(tr('toast.playFailedTooMany', { count: errorStreak }), 'error')
+        errorStreak = 0
+      }
+    }
   }
 
   function playList(list: Track[], startIndex = 0) {
@@ -815,7 +889,8 @@ export const usePlayerStore = defineStore('player', () => {
     localStorage.setItem(LS.rate, String(r))
   })
   watch(current, (t) => {
-    if (t) localStorage.setItem(LS.lastTrack, String(t.id))
+    // 在线曲目不写「最后一首」存档（重启后不可还原，避免无效 id 落盘）
+    if (t && !isOnlineTrack(t)) localStorage.setItem(LS.lastTrack, String(t.id))
   })
   // 队列快照：在各变更点显式保存（避免 watch 里对大队列反复 map/join 的开销）
   function snapshotQueue() {
@@ -938,10 +1013,10 @@ export const usePlayerStore = defineStore('player', () => {
     api.setThumbbarAlbum(t?.albumId ?? null).catch(() => {})
   })
 
-  /** 切换当前歌曲的喜欢状态 */
+  /** 切换当前歌曲的喜欢状态（在线曲目不入库，不支持收藏） */
   function toggleFav() {
     const t = current.value
-    if (!t) return
+    if (!t || isOnlineTrack(t)) return
     api
       .favoriteToggle(t.id, !t.fav)
       .then(() => {

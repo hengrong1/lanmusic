@@ -9,8 +9,13 @@
 //!
 //! 正常应只看到一条 AUMID 指向 LanMusic 的会话；若出现两条（其中一条 TITLE 为空），
 //! 即幽灵会话实锤，靠主窗口 `additional_browser_args` 禁 `MediaSessionService` 修。
+//!
+//! 平台门控：windows crate 仅在 Windows 目标下可用，examples 默认参与
+//! `cargo test` 编译，因此 `use` 与入口都按平台分开（非 Windows 为空入口）。
+#[cfg(windows)]
 use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager;
 
+#[cfg(windows)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mgr = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()?.join()?;
     let sessions = mgr.GetSessions()?;
@@ -40,3 +45,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     Ok(())
 }
+
+/// 非 Windows 平台的空入口：本示例依赖 WinRT（windows crate），
+/// 仅用于 Windows 上诊断 SMTC 幽灵会话；门控避免 `cargo test` 在 macOS/Linux 编译失败。
+#[cfg(not(windows))]
+fn main() {}

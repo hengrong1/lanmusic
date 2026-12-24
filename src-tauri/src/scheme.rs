@@ -111,6 +111,20 @@ fn bg_handle<R: Runtime>(app: AppHandle<R>, req: Request<Vec<u8>>) -> Response<V
 }
 
 fn music_handle<R: Runtime>(app: AppHandle<R>, req: Request<Vec<u8>>) -> Response<Vec<u8>> {
+    // 在线音源代理：music://remote/{token}（Windows: http://music.localhost/remote/{token}）。
+    // token 由 online_proxy_register 命令登记（脚本解析出的播放地址 + 附加请求头），
+    // 代理转发 Range 并按 CHUNK 封顶，与 WebDAV 路径行为一致。
+    if let Some(token) = parse_remote_token(&req, "remote") {
+        let Some(target) = crate::online::proxy_target(&token) else {
+            return not_found();
+        };
+        let range = req
+            .headers()
+            .get(RANGE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        return proxy_response_with_headers(&target.url, range.as_deref(), &target.headers);
+    }
     let Some(id) = parse_id(&req, "track") else {
         return not_found();
     };
@@ -434,14 +448,46 @@ pub(crate) fn proxy_response(
     client_range: Option<&str>,
     auth: ProxyAuth,
 ) -> Response<Vec<u8>> {
+    let mut headers: Vec<(String, String)> = Vec::new();
+    if let ProxyAuth::Basic(u, p) = &auth {
+        // Basic 认证头（凭证不落日志：只在这里拼进请求，url 本身不含凭证）
+        use base64::Engine as _;
+        let cred = base64::engine::general_purpose::STANDARD.encode(format!("{u}:{p}"));
+        headers.push(("Authorization".to_string(), format!("Basic {cred}")));
+    }
+    proxy_response_with_headers(url, client_range, &headers)
+}
+
+/// 经 Rust 代理远程流（在线音源 / WebDAV 共用）：转发 Range 并按 CHUNK 封顶。
+/// extra_headers 为下游请求附带头（WebDAV Basic 认证 / 在线源的 Referer、UA 等）。
+pub(crate) fn proxy_response_with_headers(
+    url: &str,
+    client_range: Option<&str>,
+    extra_headers: &[(String, String)],
+) -> Response<Vec<u8>> {
     let mut req = client().get(url);
-    req = match &auth {
-        ProxyAuth::None => req,
-        ProxyAuth::Basic(u, p) => req.basic_auth(u, Some(p)),
-    };
+    for (k, v) in extra_headers {
+        // 无效头名/头值不中断播放：跳过（登记时已校验过一轮，这里兜底）
+        let (Ok(name), Ok(value)) = (
+            reqwest::header::HeaderName::from_bytes(k.as_bytes()),
+            reqwest::header::HeaderValue::from_str(v),
+        ) else {
+            continue;
+        };
+        req = req.header(name, value);
+    }
     if let Some(r) = client_range {
         req = req.header(RANGE, cap_open_range(r));
     }
+    proxy_send(req, url, client_range)
+}
+
+/// 发送代理请求并按 CHUNK 封顶构造响应（proxy_response_with_headers 的下半段）
+fn proxy_send(
+    req: reqwest::blocking::RequestBuilder,
+    url: &str,
+    client_range: Option<&str>,
+) -> Response<Vec<u8>> {
     let Ok(resp) = req.send() else {
         // 关键日志：远端完全连不上（DNS/超时/连接被掐），WebDAV 曲目播不了时先看这条
         log::warn!("music:// 远端请求失败（网络错误）: {url}");
@@ -511,6 +557,23 @@ pub(crate) fn proxy_response(
 }
 
 fn cover_handle<R: Runtime>(app: AppHandle<R>, req: Request<Vec<u8>>) -> Response<Vec<u8>> {
+    // 在线音源封面：cover://online/{token}（Windows: http://cover.localhost/online/{token}）。
+    // 搜索结果的专辑图 URL 经 online_proxy_register 登记为 token 后走这里取回。
+    if let Some(token) = parse_remote_token(&req, "online") {
+        let Some(target) = crate::online::proxy_target(&token) else {
+            return not_found();
+        };
+        return match crate::online::fetch_image(&target.url, &target.headers) {
+            Ok(bytes) => Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, sniff_image_mime(&bytes))
+                .header(CACHE_CONTROL, "public, max-age=3600")
+                .header("Access-Control-Allow-Origin", "*")
+                .body(bytes)
+                .unwrap_or_else(|_| server_error()),
+            Err(_) => not_found(),
+        };
+    }
     let Some(id) = parse_id(&req, "album") else {
         return not_found();
     };
@@ -553,6 +616,26 @@ fn parse_id(req: &Request<Vec<u8>>, kind: &str) -> Option<i64> {
             .strip_prefix('/')?
             .parse::<i64>()
             .ok()
+    }
+}
+
+/// 解析 token 型路径（在线音源的 remote/{token} 与 cover 的 online/{token}），
+/// 同样兼容 macOS 的 host 形态与 Windows 的路径形态。
+/// token 白名单：24 位十六进制（见 `online::register_proxy_target` 的生成格式），
+/// 杜绝路径穿越与任意字符进入下游。
+fn parse_remote_token(req: &Request<Vec<u8>>, kind: &str) -> Option<String> {
+    let uri = req.uri();
+    let path = uri.path().trim_start_matches('/');
+    let token = if uri.host() == Some(kind) {
+        path.to_string()
+    } else {
+        path.strip_prefix(kind)?.strip_prefix('/')?.to_string()
+    };
+    let valid = token.len() == 24 && token.chars().all(|c| c.is_ascii_hexdigit());
+    if valid {
+        Some(token)
+    } else {
+        None
     }
 }
 

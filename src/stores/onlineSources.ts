@@ -1,0 +1,369 @@
+import { computed, reactive, ref, watch } from 'vue'
+import { defineStore } from 'pinia'
+import type { OnlineSourceInfo, OnlineTrack, SourceScript } from '@/types'
+import { api } from '@/api/commands'
+import { onlineCoverUrl, proxyRemoteUrl } from '@/api/scheme'
+import { toast } from '@/composables/useToast'
+import { t as tr } from '@/i18n/translate'
+
+/** 洛雪协议白名单（与 Rust/洛雪 preload 一致；脚本多报的源/音质会被过滤） */
+const ALL_SOURCES = ['kw', 'kg', 'tx', 'wy', 'mg', 'local'] as const
+const SUPPORT_QUALITYS = ['128k', '320k', 'flac', 'flac24bit'] as const
+
+/** musicUrl 解析结果缓存时长（直链一般有时效，取保守的 8 分钟） */
+const URL_CACHE_TTL = 8 * 60 * 1000
+/** 单次解析超时（含脚本内部多跳请求） */
+const RESOLVE_TIMEOUT = 30_000
+
+export type ScriptStatus = 'loading' | 'ready' | 'error'
+
+interface PendingResolve {
+  resolve: (v: string) => void
+  reject: (e: Error) => void
+  timer: ReturnType<typeof setTimeout>
+}
+
+/**
+ * 在线音源管理（前端侧）：
+ * - 加载脚本列表、启动 Worker 沙箱、维护各脚本的源/音质信息
+ * - resolveMusicUrl：按平台找「已就绪且支持该平台」的脚本 → 解析播放直链
+ *   （缓存 + 去重；直链注册为 music://remote/{token} 代理，见 api/scheme.ts）
+ * - trackSrc：给播放器的完整可播 src（resolve + 代理登记）
+ * - coverToken：搜索结果封面 URL → cover://online/{token}
+ * - downloadFile：解析直链后交 Rust 流式下载（进度事件 online:download-progress）
+ */
+export const useOnlineSourcesStore = defineStore('onlineSources', () => {
+  const scripts = ref<SourceScript[]>([])
+  /** scriptId → 源信息（inited 事件上报，经白名单过滤） */
+  const sourcesByScript = reactive(new Map<number, Record<string, OnlineSourceInfo>>())
+  const statusByScript = reactive(new Map<number, ScriptStatus>())
+
+  let worker: Worker | null = null
+  let loadSeq = 0
+
+  const pendingResolves = new Map<number, PendingResolve>()
+  let resolveSeq = 0
+
+  /** 直链缓存 key = `${scriptId}|${platform}|${songmid}|${quality}` */
+  const urlCache = new Map<string, { url: string; expires: number }>()
+  const pendingByUrl = new Map<string, Promise<string>>()
+  /** 封面 URL → token（跨会话去重，注册表在 Rust 侧持续存活） */
+  const coverTokens = new Map<string, string>()
+
+  const enabledScripts = computed(() => scripts.value.filter((s) => s.enabled))
+  /** 至少有一个脚本就绪且带可用源 */
+  const hasReadySource = computed(() =>
+    [...sourcesByScript.entries()].some(([id, sources]) => {
+      const st = statusByScript.get(id)
+      return st === 'ready' && !!sources && Object.keys(sources).length > 0
+    }),
+  )
+  /** 汇总信息：平台 → 支持的脚本与音质（在线音乐页展示用） */
+  const platformSupport = computed(() => {
+    const map = new Map<string, { scripts: string[]; qualitys: string[] }>()
+    for (const [id, sources] of sourcesByScript.entries()) {
+      if (statusByScript.get(id) !== 'ready') continue
+      const meta = scripts.value.find((s) => s.id === id)
+      for (const [platform, info] of Object.entries(sources)) {
+        if (!info?.actions?.includes('musicUrl') || platform === 'local') continue
+        const entry = map.get(platform) ?? { scripts: [], qualitys: [] }
+        if (!entry.scripts.includes(meta?.name ?? `#${id}`)) entry.scripts.push(meta?.name ?? `#${id}`)
+        for (const q of info.qualitys ?? []) if (!entry.qualitys.includes(q)) entry.qualitys.push(q)
+        map.set(platform, entry)
+      }
+    }
+    return map
+  })
+
+  // ---------- Worker 消息处理 ----------
+
+  function handleWorkerMessage(e: MessageEvent) {
+    const msg = e.data as Record<string, unknown>
+    switch (msg.type) {
+      case 'inited': {
+        const scriptId = Number(msg.scriptId)
+        // 白名单过滤（与洛雪 preload.js 一致：只保留已知源/音质/musicUrl 动作）
+        const raw = (msg.sources ?? {}) as Record<string, { name?: string; type?: string; actions?: string[]; qualitys?: string[] }>
+        const filtered: Record<string, OnlineSourceInfo> = {}
+        for (const key of ALL_SOURCES) {
+          const s = raw[key]
+          if (!s || s.type !== 'music') continue
+          const actions = (s.actions ?? []).filter((a) => a === 'musicUrl' || (key === 'local' && (a === 'lyric' || a === 'pic')))
+          const qualitys = (s.qualitys ?? []).filter((q) => (SUPPORT_QUALITYS as readonly string[]).includes(q))
+          if (!actions.length) continue
+          filtered[key] = { name: s.name, actions, qualitys }
+        }
+        sourcesByScript.set(scriptId, filtered)
+        statusByScript.set(scriptId, 'ready')
+        break
+      }
+      case 'load-error': {
+        const scriptId = Number(msg.scriptId)
+        statusByScript.set(scriptId, 'error')
+        const meta = scripts.value.find((s) => s.id === scriptId)
+        toast(tr('online.scriptLoadFailed', { name: meta?.name ?? `#${scriptId}`, msg: String(msg.message ?? '') }), 'error')
+        api.frontendLog('warn', `[online] 脚本加载失败 ${meta?.name ?? scriptId}: ${msg.message}`).catch(() => {})
+        break
+      }
+      case 'request-result': {
+        const pending = pendingResolves.get(Number(msg.reqId))
+        if (!pending) break
+        clearTimeout(pending.timer)
+        pendingResolves.delete(Number(msg.reqId))
+        if (msg.ok) pending.resolve(String(msg.result))
+        else pending.reject(new Error(String(msg.error ?? '解析失败')))
+        break
+      }
+      case 'http': {
+        void handleBridgeHttp(Number(msg.httpId), String(msg.url), msg.options as Record<string, unknown>)
+        break
+      }
+      case 'http-cancel': {
+        // v1：不做服务端真中止（reqwest blocking 无法中途取消已发出的请求），
+        // 结果回包时 worker 已不再等待，无副作用
+        break
+      }
+      case 'update-alert': {
+        const log = String(msg.log ?? '')
+        const scriptId = Number(msg.scriptId)
+        const meta = scripts.value.find((s) => s.id === scriptId)
+        toast(`${meta?.name ?? '音源'}：${log}`, 'info', 'online-update-alert')
+        break
+      }
+      default:
+        break
+    }
+  }
+
+  async function handleBridgeHttp(httpId: number, url: string, options: Record<string, unknown>) {
+    try {
+      const resp = await api.onlineProxyHttp({
+        url,
+        method: (options.method as string) || 'GET',
+        headers: (options.headers as [string, string][]) || [],
+        bodyText: (options.body as { text?: string } | null)?.text ?? null,
+        bodyB64: (options.body as { b64?: string } | null)?.b64 ?? null,
+        timeoutMs: (options.timeout as number | null) ?? null,
+      })
+      worker?.postMessage({ type: 'http-result', httpId, resp })
+    } catch (err) {
+      worker?.postMessage({
+        type: 'http-result',
+        httpId,
+        error: { message: err instanceof Error ? err.message : String(err) },
+      })
+    }
+  }
+
+  // ---------- Worker 生命周期 ----------
+
+  function terminateWorker() {
+    if (worker) {
+      worker.terminate()
+      worker = null
+    }
+    for (const pending of pendingResolves.values()) {
+      clearTimeout(pending.timer)
+      pending.reject(new Error(tr('online.scriptBusyReset')))
+    }
+    pendingResolves.clear()
+    sourcesByScript.clear()
+    statusByScript.clear()
+    urlCache.clear()
+    pendingByUrl.clear()
+  }
+
+  async function startWorker() {
+    const seq = ++loadSeq
+    terminateWorker()
+    const enabled = enabledScripts.value
+    if (!enabled.length) return
+    const w = new Worker(new URL('../worker/sourceWorker.ts', import.meta.url), { type: 'module' })
+    worker = w
+    w.onmessage = (e) => {
+      if (w !== worker) return
+      handleWorkerMessage(e)
+    }
+    w.onerror = (e) => {
+      api.frontendLog('error', `[online] worker error: ${e.message}`).catch(() => {})
+    }
+    // 逐个装载（Worker 内部串行处理 load，互不干扰）
+    for (const script of enabled) {
+      if (seq !== loadSeq || !worker) return // 期间被重载
+      statusByScript.set(script.id, 'loading')
+      try {
+        const text = await api.sourceScriptGetScript(script.id)
+        worker?.postMessage({
+          type: 'load',
+          scriptId: script.id,
+          script: text,
+          meta: {
+            name: script.name,
+            description: script.description ?? undefined,
+            author: script.author ?? undefined,
+            version: script.version ?? undefined,
+            homepage: script.homepage ?? undefined,
+          },
+        })
+      } catch (err) {
+        statusByScript.set(script.id, 'error')
+        toast(tr('online.scriptLoadFailed', { name: script.name, msg: err instanceof Error ? err.message : String(err) }), 'error')
+      }
+    }
+  }
+
+  /** 拉取脚本列表并重建 Worker（导入/启停/删除后调用） */
+  async function reload() {
+    scripts.value = await api.sourceScriptList().catch(() => [])
+    await startWorker()
+  }
+
+  async function init() {
+    if (scripts.value.length || worker) return
+    await reload()
+  }
+
+  // ---------- 解析 ----------
+
+  /** 找到支持该平台的脚本（第一个就绪者） */
+  function pickScript(platform: string): { scriptId: number; qualitys: string[] } | null {
+    for (const [id, sources] of sourcesByScript.entries()) {
+      if (statusByScript.get(id) !== 'ready') continue
+      const info = sources[platform]
+      if (!info?.actions?.includes('musicUrl')) continue
+      return { scriptId: id, qualitys: info.qualitys ?? [] }
+    }
+    return null
+  }
+
+  /** 音质选择：优先用户偏好，脚本不支持时取其声明的最高档 */
+  function pickQuality(preferred: string, qualitys: string[]): string {
+    if (qualitys.includes(preferred)) return preferred
+    const order = SUPPORT_QUALITYS
+    for (let i = order.length - 1; i >= 0; i--) {
+      if (qualitys.includes(order[i])) return order[i]
+    }
+    return qualitys[qualitys.length - 1] ?? '128k'
+  }
+
+  function resolveViaWorker(scriptId: number, platform: string, quality: string, musicInfo: Record<string, unknown>): Promise<string> {
+    return new Promise<string>((resolve, reject) => {
+      const reqId = ++resolveSeq
+      const timer = setTimeout(() => {
+        pendingResolves.delete(reqId)
+        reject(new Error(tr('online.resolveTimeout')))
+      }, RESOLVE_TIMEOUT)
+      pendingResolves.set(reqId, { resolve, reject, timer })
+      worker?.postMessage({ type: 'request', reqId, scriptId, source: platform, action: 'musicUrl', info: { type: quality, musicInfo } })
+      if (!worker) {
+        clearTimeout(timer)
+        pendingResolves.delete(reqId)
+        reject(new Error(tr('online.noRuntime')))
+      }
+    })
+  }
+
+  /** 解析播放直链（按平台路由到可用脚本；缓存 8 分钟；同 key 请求复用中的 Promise） */
+  async function resolveMusicUrl(platform: string, musicInfo: Record<string, unknown>, preferredQuality = '320k'): Promise<{ url: string; quality: string }> {
+    const picked = pickScript(platform)
+    if (!picked) throw new Error(tr('online.noScriptForPlatform', { platform }))
+    const quality = pickQuality(preferredQuality, picked.qualitys)
+    const songmid = String((musicInfo as { songmid?: unknown }).songmid ?? '')
+    const key = `${picked.scriptId}|${platform}|${songmid}|${quality}`
+    const cached = urlCache.get(key)
+    if (cached && cached.expires > Date.now()) return { url: cached.url, quality }
+    const existing = pendingByUrl.get(key)
+    if (existing) return { url: await existing, quality }
+    const promise = resolveViaWorker(picked.scriptId, platform, quality, musicInfo)
+      .then((url) => {
+        urlCache.set(key, { url, expires: Date.now() + URL_CACHE_TTL })
+        return url
+      })
+      .finally(() => pendingByUrl.delete(key))
+    pendingByUrl.set(key, promise)
+    return { url: await promise, quality }
+  }
+
+  /** 在线曲目的完整可播 src（resolve + 登记）。token 交给调用方在切歌后释放 */
+  async function trackSrc(
+    t: OnlineTrack,
+    preferredQuality?: string,
+  ): Promise<{ src: string; url: string; quality: string; token: string }> {
+    const { url, quality } = await resolveMusicUrl(t.platform, t.musicInfo, preferredQuality ?? '320k')
+    const token = await api.onlineProxyRegister(url, [])
+    return { src: proxyRemoteUrl(token), url, quality, token }
+  }
+
+  /** 搜索结果封面 URL → 代理 token（cover://online/{token}），同 URL 复用 */
+  async function coverToken(picUrl: string): Promise<string | null> {
+    if (!picUrl) return null
+    const hit = coverTokens.get(picUrl)
+    if (hit) return hit
+    try {
+      const token = await api.onlineProxyRegister(picUrl, [])
+      coverTokens.set(picUrl, token)
+      return token
+    } catch {
+      return null
+    }
+  }
+
+  function coverSrc(token: string | null | undefined): string | null {
+    return token ? onlineCoverUrl(token) : null
+  }
+
+  /** 下载：解析直链 → Rust 流式落盘。返回落地路径 */
+  async function downloadFile(t: OnlineTrack, dir: string, preferredQuality = '320k'): Promise<string> {
+    const { url } = await resolveMusicUrl(t.platform, t.musicInfo, preferredQuality)
+    const ext = extFromUrl(url)
+    const name = `${sanitizeName(t.artist ?? '')} - ${sanitizeName(t.title)}${ext ? '.' + ext : ''}`
+    return api.onlineDownload(url, [], dir, name)
+  }
+
+  function sanitizeName(s: string): string {
+    return s.replace(/[\\/:*?"<>|]/g, ' ').replace(/\s+/g, ' ').trim() || 'download'
+  }
+
+  function extFromUrl(url: string): string {
+    try {
+      const path = new URL(url).pathname
+      const m = /\.(\w{2,5})$/.exec(path)
+      if (m) {
+        const e = m[1].toLowerCase()
+        if (['mp3', 'flac', 'm4a', 'aac', 'ogg', 'opus', 'wav', 'ape', 'wma'].includes(e)) return e
+      }
+    } catch {
+      /* ignore */
+    }
+    return 'mp3'
+  }
+
+  /** 切歌后释放旧的代理 token（防注册表无限增长） */
+  function releaseToken(token: string | null | undefined) {
+    if (token) api.onlineProxyRelease(token).catch(() => {})
+  }
+
+  // 脚本启停/导入/删除后的重载由调用方（设置页）触发；这里监听 enabled 集合变化兜底
+  watch(enabledScripts, () => {
+    if (!worker) void startWorker()
+  })
+
+  return {
+    scripts,
+    enabledScripts,
+    hasReadySource,
+    platformSupport,
+    statusByScript,
+    sourcesByScript,
+    init,
+    reload,
+    resolveMusicUrl,
+    trackSrc,
+    coverToken,
+    coverSrc,
+    downloadFile,
+    releaseToken,
+    pickQuality,
+    SUPPORT_QUALITYS,
+  }
+})

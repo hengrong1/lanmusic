@@ -1,0 +1,1092 @@
+//! 在线音源（兼容洛雪自定义源脚本协议）。
+//!
+//! 职责划分（与洛雪官方架构一致）：
+//! - **搜索（本模块内置）**：调用酷我/酷狗/QQ/网易云四家平台的公开搜索接口获取
+//!   曲目元数据（与未登录状态下官方页面可获取的数据同源），仅用于「找到歌」；
+//! - **取播放地址（用户脚本）**：音频直链完全由用户自行导入的洛雪协议音源脚本
+//!   返回（脚本在前端 Worker 沙箱运行，见 src/worker/sourceWorker.ts），应用本身
+//!   不内置任何平台取链逻辑、不内置任何音源；
+//! - **代理（本模块）**：脚本返回的播放/封面 URL 经 `music://remote/{token}` /
+//!   `cover://online/{token}` 自定义协议代理转发（脚本网络桥同样经 `online_proxy_http`
+//!   由 Rust 侧 reqwest 发出，规避 WebView 跨域与凭证暴露）。
+//!
+//! 脚本存储于 SQLite `source_scripts` 表（用户自行导入，可启停/删除）。
+
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use percent_encoding::NON_ALPHANUMERIC;
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter};
+
+use rusqlite::Connection;
+
+// ---------------------------------------------------------------- 常量
+
+const UA_DESKTOP: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+
+/// 脚本网络桥响应体上限（脚本接口响应都是 JSON/文本级，20MB 纯属防失控）
+const BRIDGE_BODY_CAP: u64 = 20 * 1024 * 1024;
+/// 在线封面图上限
+const IMAGE_CAP: u64 = 8 * 1024 * 1024;
+/// 在线导入脚本的大小上限（洛雪脚本通常几十 KB）
+const SCRIPT_CAP: u64 = 2 * 1024 * 1024;
+
+/// 在线下载进度事件（200ms 节流；total=0 表示总量未知）
+pub const DOWNLOAD_PROGRESS_EVENT: &str = "online:download-progress";
+
+fn encode_query(s: &str) -> String {
+    percent_encoding::utf8_percent_encode(s, NON_ALPHANUMERIC).to_string()
+}
+
+// ---------------------------------------------------------------- 代理注册表
+
+/// 经自定义协议代理的远程目标：脚本返回的播放地址（music://remote/{token}）
+/// 与搜索结果的封面地址（cover://online/{token}）都登记在这里。
+#[derive(Debug)]
+pub struct ProxyTarget {
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+}
+
+static PROXY_TARGETS: OnceLock<Mutex<HashMap<String, Arc<ProxyTarget>>>> = OnceLock::new();
+static PROXY_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn registry() -> &'static Mutex<HashMap<String, Arc<ProxyTarget>>> {
+    PROXY_TARGETS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn validate_proxy_url(url: &str) -> Result<(), String> {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("仅支持 http/https 地址".to_string());
+    }
+    if url.len() > 4096 {
+        return Err("URL 过长".to_string());
+    }
+    Ok(())
+}
+
+fn validate_headers(headers: &[(String, String)]) -> Result<(), String> {
+    for (k, v) in headers {
+        if reqwest::header::HeaderName::from_bytes(k.as_bytes()).is_err() {
+            return Err(format!("非法请求头名称: {k}"));
+        }
+        if reqwest::header::HeaderValue::from_str(v).is_err() {
+            return Err(format!("非法请求头值: {k}"));
+        }
+    }
+    Ok(())
+}
+
+/// 登记一个远程代理目标，返回 24 位十六进制 token（协议路由按此格式校验）
+pub fn register_proxy_target(url: String, headers: Vec<(String, String)>) -> Result<String, String> {
+    validate_proxy_url(&url)?;
+    validate_headers(&headers)?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let token = format!(
+        "{:016x}{:08x}",
+        nanos,
+        PROXY_SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    registry()
+        .lock()
+        .map_err(|_| "代理注册表不可用".to_string())?
+        .insert(token.clone(), Arc::new(ProxyTarget { url, headers }));
+    Ok(token)
+}
+
+pub fn proxy_target(token: &str) -> Option<Arc<ProxyTarget>> {
+    registry().lock().ok()?.get(token).cloned()
+}
+
+pub fn release_proxy_target(token: &str) {
+    if let Ok(mut map) = registry().lock() {
+        map.remove(token);
+    }
+}
+
+// ---------------------------------------------------------------- 音源脚本存储
+
+/// 音源脚本条目（不含脚本原文；原文经 `source_script_get_script` 单独取，避免列表 IPC 携带大文本）
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceScriptInfo {
+    pub id: i64,
+    pub name: String,
+    pub description: Option<String>,
+    pub author: Option<String>,
+    pub version: Option<String>,
+    pub homepage: Option<String>,
+    /// 在线导入时的来源链接（脚本更新时可重新导入）
+    pub update_url: Option<String>,
+    pub enabled: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// 脚本头部注释元数据（LX 协议：`/** @name xxx ... */`）
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ScriptMeta {
+    pub name: String,
+    pub description: Option<String>,
+    pub author: Option<String>,
+    pub version: Option<String>,
+    pub homepage: Option<String>,
+}
+
+/// 解析脚本头部块注释里的 `@name/@description/@author/@version/@homepage`。
+/// 仅认脚本开头第一段 `/** ... */` 块注释（与洛雪行为一致）。
+pub fn parse_script_meta(script: &str) -> ScriptMeta {
+    let trimmed = script.trim_start();
+    let body = match trimmed.strip_prefix("/**") {
+        Some(rest) => match rest.find("*/") {
+            Some(i) => &rest[..i],
+            None => "",
+        },
+        None => "",
+    };
+    // 行首容忍缩进与连续的注释星号；字段值支持 `@tag value` 与 `@tag: value`
+    let field = |tag: &str| -> Option<String> {
+        for line in body.lines() {
+            let line = line.trim_start().trim_start_matches('*').trim_start();
+            let Some(rest) = line.strip_prefix(tag) else {
+                continue;
+            };
+            let rest = rest.trim_start().strip_prefix(':').unwrap_or(rest).trim_start();
+            if rest.is_empty() {
+                return None;
+            }
+            return Some(rest.chars().take(200).collect());
+        }
+        None
+    };
+    ScriptMeta {
+        name: field("@name").unwrap_or_else(|| "未命名音源".to_string()),
+        description: field("@description"),
+        author: field("@author"),
+        version: field("@version"),
+        homepage: field("@homepage"),
+    }
+}
+
+const SCRIPT_COLUMNS: &str =
+    "id, name, description, author, version, homepage, update_url, enabled, created_at, updated_at";
+
+fn row_to_script(r: &rusqlite::Row) -> rusqlite::Result<SourceScriptInfo> {
+    Ok(SourceScriptInfo {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        description: r.get(2)?,
+        author: r.get(3)?,
+        version: r.get(4)?,
+        homepage: r.get(5)?,
+        update_url: r.get(6)?,
+        enabled: r.get::<_, i64>(7)? != 0,
+        created_at: r.get(8)?,
+        updated_at: r.get(9)?,
+    })
+}
+
+pub fn list_scripts(conn: &Connection) -> Vec<SourceScriptInfo> {
+    let mut stmt = match conn.prepare(&format!(
+        "SELECT {SCRIPT_COLUMNS} FROM source_scripts ORDER BY created_at DESC, id DESC"
+    )) {
+        Ok(s) => s,
+        Err(_) => return Vec::new(),
+    };
+    let rows = stmt.query_map([], row_to_script);
+    match rows {
+        Ok(rows) => rows.filter_map(|r| r.ok()).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// 导入脚本（文本）。同一脚本原文重复导入时返回已有条目（不重复建行）。
+pub fn import_script_text(
+    conn: &Connection,
+    script: &str,
+    update_url: Option<&str>,
+) -> Result<SourceScriptInfo, String> {
+    let script = script.trim();
+    if script.is_empty() {
+        return Err("脚本文本为空".to_string());
+    }
+    if script.len() as u64 > SCRIPT_CAP {
+        return Err("脚本过大（超过 2MB）".to_string());
+    }
+    let meta = parse_script_meta(script);
+    let now = now_millis();
+
+    // 原文去重：同内容已存在则直接返回（不更新元数据，脚本没变）
+    let existing: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM source_scripts WHERE script = ?1",
+            [script],
+            |r| r.get(0),
+        )
+        .ok();
+    if let Some(id) = existing {
+        return get_script_info(conn, id).ok_or_else(|| "导入失败：读取已有条目出错".to_string());
+    }
+
+    conn.execute(
+        "INSERT INTO source_scripts (name, description, author, version, homepage, update_url, script, enabled, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?8)",
+        rusqlite::params![
+            meta.name,
+            meta.description,
+            meta.author,
+            meta.version,
+            meta.homepage,
+            update_url,
+            script,
+            now
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    let id = conn.last_insert_rowid();
+    get_script_info(conn, id).ok_or_else(|| "导入失败：读取新条目出错".to_string())
+}
+
+/// 从在线导入：拉取 URL 文本后落库（网络请求由调用方在 spawn_blocking 中执行）
+pub fn fetch_script_from_url(url: &str) -> Result<String, String> {
+    validate_proxy_url(url)?;
+    let resp = bridge_client()
+        .get(url)
+        .header("User-Agent", UA_DESKTOP)
+        .timeout(Duration::from_secs(30))
+        .send()
+        .map_err(|e| format!("下载脚本失败: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("下载脚本失败: HTTP {status}"));
+    }
+    let mut bytes = Vec::new();
+    resp.take(SCRIPT_CAP + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("读取脚本失败: {e}"))?;
+    if bytes.len() as u64 > SCRIPT_CAP {
+        return Err("脚本过大（超过 2MB）".to_string());
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// 从本地文件导入：读文件文本（前端无 fs 插件，文件读取在 Rust 侧完成）
+pub fn fetch_script_from_file(path: &str) -> Result<String, String> {
+    let p = PathBuf::from(path);
+    if !p.is_file() {
+        return Err(format!("文件不存在: {path}"));
+    }
+    let bytes = std::fs::read(&p).map_err(|e| format!("读取文件失败: {e}"))?;
+    if bytes.len() as u64 > SCRIPT_CAP {
+        return Err("脚本过大（超过 2MB）".to_string());
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+pub fn get_script_info(conn: &Connection, id: i64) -> Option<SourceScriptInfo> {
+    conn.query_row(
+        &format!("SELECT {SCRIPT_COLUMNS} FROM source_scripts WHERE id = ?1"),
+        [id],
+        row_to_script,
+    )
+    .ok()
+}
+
+/// 取脚本原文（前端 Worker 初始化时用）
+pub fn get_script_text(conn: &Connection, id: i64) -> Option<String> {
+    conn.query_row(
+        "SELECT script FROM source_scripts WHERE id = ?1",
+        [id],
+        |r| r.get(0),
+    )
+    .ok()
+}
+
+pub fn remove_script(conn: &Connection, id: i64) -> bool {
+    conn.execute("DELETE FROM source_scripts WHERE id = ?1", [id])
+        .map(|n| n > 0)
+        .unwrap_or(false)
+}
+
+pub fn set_script_enabled(conn: &Connection, id: i64, enabled: bool) -> Result<(), String> {
+    let n = conn
+        .execute(
+            "UPDATE source_scripts SET enabled = ?1, updated_at = ?2 WHERE id = ?3",
+            rusqlite::params![if enabled { 1 } else { 0 }, now_millis(), id],
+        )
+        .map_err(|e| e.to_string())?;
+    if n == 0 {
+        return Err(format!("脚本不存在: {id}"));
+    }
+    Ok(())
+}
+
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------- 平台搜索
+
+/// 一条在线搜索结果。music_info 为已构造好的洛雪 musicInfo 对象（含各平台
+/// 兼容别名字段，前端原样透传给音源脚本），songmid 为平台内主键（kw=rid /
+/// kg=hash / tx=songmid / wy=歌曲 id，均与洛雪字段口径一致）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OnlineSearchResult {
+    pub platform: String,
+    pub songmid: String,
+    pub name: String,
+    pub singer: String,
+    pub album: Option<String>,
+    pub album_pic: Option<String>,
+    pub duration_ms: Option<i64>,
+    pub music_info: serde_json::Value,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OnlineSearchError {
+    pub platform: String,
+    pub message: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OnlineSearchOutcome {
+    pub results: Vec<OnlineSearchResult>,
+    pub errors: Vec<OnlineSearchError>,
+}
+
+/// 并发搜索多个平台（每个平台独立线程，失败互不影响）。
+/// 平台代码：kw 酷我 / kg 酷狗 / tx QQ / wy 网易 / mg 咪咕（暂不可用，公开
+/// 搜索接口有风控；脚本仍可解析 mg 的播放地址，只是搜索不出 mg 结果）。
+pub fn search_all(keyword: &str, platforms: &[String], limit: usize) -> OnlineSearchOutcome {
+    let limit = limit.clamp(1, 30);
+    let keyword = keyword.trim();
+    let mut handles = Vec::new();
+    for p in platforms {
+        let p = p.trim().to_ascii_lowercase();
+        let keyword = keyword.to_string();
+        handles.push(std::thread::spawn(move || {
+            let res = run_search(&p, &keyword, limit);
+            (p, res)
+        }));
+    }
+    let mut results = Vec::new();
+    let mut errors = Vec::new();
+    for h in handles {
+        match h.join() {
+            Ok((_, Ok(list))) => results.extend(list),
+            Ok((p, Err(e))) => errors.push(OnlineSearchError { platform: p, message: e }),
+            Err(_) => errors.push(OnlineSearchError {
+                platform: "?".to_string(),
+                message: "搜索线程崩溃".to_string(),
+            }),
+        }
+    }
+    OnlineSearchOutcome { results, errors }
+}
+
+fn run_search(platform: &str, keyword: &str, limit: usize) -> Result<Vec<OnlineSearchResult>, String> {
+    if keyword.is_empty() {
+        return Err("关键词为空".to_string());
+    }
+    let client = search_client();
+    match platform {
+        "kw" => search_kw(client, keyword, limit),
+        "kg" => search_kg(client, keyword, limit),
+        "tx" => search_tx(client, keyword, limit),
+        "wy" => search_wy(client, keyword, limit),
+        "mg" => Err("咪咕搜索暂不可用（公开接口风控）".to_string()),
+        _ => Err(format!("不支持的平台: {platform}")),
+    }
+}
+
+fn search_client() -> &'static reqwest::blocking::Client {
+    static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::blocking::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::limited(3))
+            .build()
+            .expect("构建搜索 HTTP 客户端失败")
+    })
+}
+
+/// 酷我老的 `r.s` 接口返回的是**单引号伪 JSON**（`{'KEY':'val'}`），不是合法 JSON。
+/// 这里做一次受控转换：引号感知的字符级状态机，把字符串内的双引号转义、
+/// 单引号界定符换成双引号；字符串值内的撇号（如歌名 "Don't"）酷温侧以 HTML
+/// 实体（&#39;）出现，不受影响。
+fn relax_single_quotes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 16);
+    let mut in_str = false;
+    for c in s.chars() {
+        match c {
+            '\'' => {
+                in_str = !in_str;
+                out.push('"');
+            }
+            '"' if in_str => out.push_str("\\\""),
+            '\\' if in_str => out.push_str("\\\\"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// 酷我字段值里的 HTML 实体（AARTIST 里常见 &nbsp; 等）
+fn unescape_entities(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    s.replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+        .replace("&quot;", "\"")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+}
+
+fn get_str(v: &serde_json::Value, key: &str) -> Option<String> {
+    match v.get(key) {
+        Some(serde_json::Value::String(s)) => Some(s.clone()),
+        Some(serde_json::Value::Number(n)) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn search_kw(
+    client: &reqwest::blocking::Client,
+    keyword: &str,
+    limit: usize,
+) -> Result<Vec<OnlineSearchResult>, String> {
+    let url = format!(
+        "http://search.kuwo.cn/r.s?all={}&ft=music&itemset=web_2016&nodeid=1&pn=0&rn={}&rformat=json&encoding=utf8&vipver=MUSIC_8.7.2.0_W9",
+        encode_query(keyword),
+        limit
+    );
+    let text = client
+        .get(&url)
+        .header("User-Agent", UA_DESKTOP)
+        .send()
+        .and_then(|r| r.error_for_status())
+        .and_then(|r| r.text())
+        .map_err(|e| format!("请求酷我搜索失败: {e}"))?;
+    let v: serde_json::Value =
+        serde_json::from_str(&relax_single_quotes(&text)).map_err(|e| format!("解析酷我搜索失败: {e}"))?;
+    let list = v
+        .get("abslist")
+        .and_then(|x| x.as_array())
+        .ok_or_else(|| "酷我搜索响应缺少 abslist".to_string())?;
+    let mut out = Vec::new();
+    for item in list {
+        let Some(rid) = get_str(item, "MUSICRID")
+            .and_then(|r| r.strip_prefix("MUSIC_").map(|s| s.to_string()))
+            .or_else(|| get_str(item, "MUSICRID"))
+        else {
+            continue;
+        };
+        let name = get_str(item, "NAME").unwrap_or_default();
+        if name.is_empty() {
+            continue;
+        }
+        let singer = get_str(item, "ARTIST").map(|s| unescape_entities(&s)).unwrap_or_default();
+        let album = get_str(item, "ALBUM").map(|s| unescape_entities(&s)).filter(|s| !s.is_empty());
+        let album_id = get_str(item, "ALBUMID");
+        let duration_ms = get_str(item, "DURATION").and_then(|s| s.parse::<i64>().ok()).map(|s| s * 1000);
+        // 封面：web_albumpic_short 为相对路径（如 "90/33/25.jpg"），拼到酷我图床
+        let album_pic = get_str(item, "web_albumpic_short")
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("https://img4.kuwo.cn/star/albumcover/{s}"));
+        let music_info = serde_json::json!({
+            "songmid": rid,
+            "id": rid,
+            "rid": rid,
+            "name": name,
+            "songname": name,
+            "singer": singer,
+            "albumId": album_id,
+            "albumName": album,
+            "interval": duration_ms,
+            "source": "kw",
+        });
+        out.push(OnlineSearchResult {
+            platform: "kw".to_string(),
+            songmid: rid,
+            name,
+            singer,
+            album,
+            album_pic,
+            duration_ms,
+            music_info,
+        });
+    }
+    Ok(out)
+}
+
+fn search_kg(
+    client: &reqwest::blocking::Client,
+    keyword: &str,
+    limit: usize,
+) -> Result<Vec<OnlineSearchResult>, String> {
+    let url = format!(
+        "https://songsearch.kugou.com/song_search_v2?keyword={}&page=1&pagesize={limit}",
+        encode_query(keyword)
+    );
+    let v: serde_json::Value = client
+        .get(&url)
+        .header("User-Agent", UA_DESKTOP)
+        .send()
+        .and_then(|r| r.error_for_status())
+        .and_then(|r| r.json())
+        .map_err(|e| format!("请求酷狗搜索失败: {e}"))?;
+    let list = v
+        .pointer("/data/lists")
+        .and_then(|x| x.as_array())
+        .ok_or_else(|| "酷狗搜索响应缺少 data.lists".to_string())?;
+    let mut out = Vec::new();
+    for item in list {
+        // 洛雪口径：kg 的 songmid = hash（小写）
+        let hash = get_str(item, "FileHash").filter(|s| !s.is_empty());
+        let Some(hash) = hash else { continue };
+        let hash_lc = hash.to_ascii_lowercase();
+        let name = get_str(item, "SongName").unwrap_or_default();
+        if name.is_empty() {
+            continue;
+        }
+        let singer = get_str(item, "SingerName").unwrap_or_default();
+        let album = get_str(item, "AlbumName").filter(|s| !s.is_empty());
+        let album_id = get_str(item, "AlbumID");
+        let duration_ms = match item.get("Duration") {
+            Some(serde_json::Value::Number(n)) => n.as_i64().map(|s| s * 1000),
+            Some(serde_json::Value::String(s)) => s.parse::<i64>().ok().map(|s| s * 1000),
+            _ => None,
+        };
+        // Image 带 {size} 占位符（如 stdmusic/{size}/...），取 480px 档
+        let album_pic = get_str(item, "Image")
+            .filter(|s| !s.is_empty())
+            .map(|s| s.replace("{size}", "480"));
+        let music_info = serde_json::json!({
+            "songmid": hash_lc,
+            "hash": hash_lc,
+            "name": name,
+            "songname": name,
+            "singer": singer,
+            "albumId": album_id,
+            "albumName": album,
+            "interval": duration_ms,
+            "source": "kg",
+        });
+        out.push(OnlineSearchResult {
+            platform: "kg".to_string(),
+            songmid: hash_lc,
+            name,
+            singer,
+            album,
+            album_pic,
+            duration_ms,
+            music_info,
+        });
+    }
+    Ok(out)
+}
+
+fn search_tx(
+    client: &reqwest::blocking::Client,
+    keyword: &str,
+    limit: usize,
+) -> Result<Vec<OnlineSearchResult>, String> {
+    let url = format!(
+        "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?ct=24&qqmusic_ver=5&remoteplace=txt.yqq.top&t=0&aggr=1&cr=1&catZhida=0&lossless=0&flag_qc=0&p=1&n={limit}&w={}&format=json&utf8=1",
+        encode_query(keyword)
+    );
+    let v: serde_json::Value = client
+        .get(&url)
+        .header("User-Agent", UA_DESKTOP)
+        .header("Referer", "https://y.qq.com/")
+        .send()
+        .and_then(|r| r.error_for_status())
+        .and_then(|r| r.json())
+        .map_err(|e| format!("请求 QQ 音乐搜索失败: {e}"))?;
+    let list = v
+        .pointer("/data/song/list")
+        .and_then(|x| x.as_array())
+        .ok_or_else(|| "QQ 音乐搜索响应缺少 data.song.list".to_string())?;
+    let mut out = Vec::new();
+    for item in list {
+        let Some(songmid) = get_str(item, "songmid").filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let name = get_str(item, "songname").unwrap_or_default();
+        if name.is_empty() {
+            continue;
+        }
+        let singers: Vec<String> = item
+            .get("singer")
+            .and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|s| s.get("name").and_then(|n| n.as_str()).map(|n| n.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let singer = singers.join("/");
+        let album = get_str(item, "albumname").filter(|s| !s.is_empty());
+        let album_mid = get_str(item, "albummid");
+        let interval = item.get("interval").and_then(|x| x.as_i64());
+        let duration_ms = interval.map(|s| s * 1000);
+        let album_pic = album_mid
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|mid| format!("https://y.gtimg.cn/music/photo_new/T002R500x500M000{mid}.jpg"));
+        let music_info = serde_json::json!({
+            "songmid": songmid,
+            "media_mid": get_str(item, "media_mid"),
+            "name": name,
+            "songname": name,
+            "singer": singer,
+            "singers": singers,
+            "albumId": album_mid,
+            "albumMid": album_mid,
+            "albumName": album,
+            "interval": duration_ms,
+            "source": "tx",
+        });
+        out.push(OnlineSearchResult {
+            platform: "tx".to_string(),
+            songmid,
+            name,
+            singer,
+            album,
+            album_pic,
+            duration_ms,
+            music_info,
+        });
+    }
+    Ok(out)
+}
+
+fn search_wy(
+    client: &reqwest::blocking::Client,
+    keyword: &str,
+    limit: usize,
+) -> Result<Vec<OnlineSearchResult>, String> {
+    let url = format!(
+        "https://music.163.com/api/search/get/web?s={}&type=1&limit={limit}&offset=0",
+        encode_query(keyword)
+    );
+    let v: serde_json::Value = client
+        .get(&url)
+        .header("User-Agent", UA_DESKTOP)
+        .header("Referer", "https://music.163.com/")
+        .send()
+        .and_then(|r| r.error_for_status())
+        .and_then(|r| r.json())
+        .map_err(|e| format!("请求网易云音乐搜索失败: {e}"))?;
+    let list = v
+        .pointer("/result/songs")
+        .and_then(|x| x.as_array())
+        .ok_or_else(|| "网易云音乐搜索响应缺少 result.songs".to_string())?;
+    let mut out = Vec::new();
+    for item in list {
+        let Some(id) = item.get("id").and_then(|x| x.as_i64()) else {
+            continue;
+        };
+        let songmid = id.to_string();
+        let name = get_str(item, "name").unwrap_or_default();
+        if name.is_empty() {
+            continue;
+        }
+        let artists: Vec<String> = item
+            .get("artists")
+            .and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|s| s.get("name").and_then(|n| n.as_str()).map(|n| n.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let singer = artists.join("/");
+        let album = item
+            .get("album")
+            .map(|a| get_str(a, "name").filter(|s| !s.is_empty()))
+            .unwrap_or(None);
+        let album_id = item
+            .get("album")
+            .and_then(|a| a.get("id"))
+            .and_then(|x| x.as_i64())
+            .map(|x| x.to_string());
+        let duration_ms = item.get("duration").and_then(|x| x.as_i64());
+        // 该接口不返回 picUrl（封面 id 需要加密路径才能拼出图床地址），v1 置空
+        let music_info = serde_json::json!({
+            "songmid": songmid,
+            "id": id,
+            "name": name,
+            "songname": name,
+            "singer": singer,
+            "artists": artists,
+            "albumId": album_id,
+            "albumName": album,
+            "interval": duration_ms,
+            "source": "wy",
+        });
+        out.push(OnlineSearchResult {
+            platform: "wy".to_string(),
+            songmid,
+            name,
+            singer,
+            album,
+            album_pic: None,
+            duration_ms,
+            music_info,
+        });
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------- 脚本网络桥
+
+/// 音源脚本发出的 HTTP 请求（前端 Worker 经 IPC 转发；body 以 base64/文本二选一）
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyHttpRequest {
+    pub url: String,
+    #[serde(default = "default_method")]
+    pub method: String,
+    #[serde(default)]
+    pub headers: Vec<(String, String)>,
+    #[serde(default)]
+    pub body_text: Option<String>,
+    #[serde(default)]
+    pub body_b64: Option<String>,
+    /// 毫秒（洛雪协议上限 60s）
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+fn default_method() -> String {
+    "GET".to_string()
+}
+
+/// 网络桥响应（对齐洛雪 request 回调的 resp 形状：statusCode/headers/body/raw）
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyHttpResponse {
+    pub status: u16,
+    pub status_message: String,
+    /// 小写头名（reqwest 头名本身小写）
+    pub headers: Vec<(String, String)>,
+    /// 原始字节（base64）——脚本的 resp.raw
+    pub body_b64: String,
+    /// UTF-8 lossy 文本——脚本的 resp.body（是否 JSON 由前端再尝试解析，与 needle 行为一致）
+    pub body_text: Option<String>,
+}
+
+/// 脚本网络桥 / 在线导入 / 下载共用客户端：跟随 5 跳重定向
+pub fn bridge_client() -> &'static reqwest::blocking::Client {
+    static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::blocking::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::limited(5))
+            .build()
+            .expect("构建网络桥 HTTP 客户端失败")
+    })
+}
+
+pub fn bridge_http(req: ProxyHttpRequest) -> Result<ProxyHttpResponse, String> {
+    validate_proxy_url(&req.url)?;
+    let method = reqwest::Method::from_bytes(req.method.to_ascii_uppercase().as_bytes())
+        .map_err(|e| format!("非法 HTTP 方法 {}: {e}", req.method))?;
+    validate_headers(&req.headers)?;
+    let mut r = bridge_client().request(method, &req.url);
+    let mut has_ua = false;
+    for (k, v) in &req.headers {
+        if k.eq_ignore_ascii_case("user-agent") && !v.trim().is_empty() {
+            has_ua = true;
+        }
+        r = r.header(k.as_str(), v);
+    }
+    // 未设置 UA 时给一个浏览器 UA：不少平台接口会拒绝无 UA 请求
+    if !has_ua {
+        r = r.header("User-Agent", UA_DESKTOP);
+    }
+    if let Some(b64) = &req.body_b64 {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|e| format!("请求体解码失败: {e}"))?;
+        r = r.body(bytes);
+    } else if let Some(text) = &req.body_text {
+        r = r.body(text.clone());
+    }
+    let timeout = Duration::from_millis(req.timeout_ms.unwrap_or(20_000).clamp(1, 60_000));
+    r = r.timeout(timeout);
+    let resp = r.send().map_err(|e| format!("请求失败: {e}"))?;
+    let status = resp.status();
+    let status_message = status.canonical_reason().unwrap_or("").to_string();
+    let headers: Vec<(String, String)> = resp
+        .headers()
+        .iter()
+        .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
+        .collect();
+    let mut bytes = Vec::new();
+    resp.take(BRIDGE_BODY_CAP)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("读取响应失败: {e}"))?;
+    let body_text = String::from_utf8_lossy(&bytes).into_owned();
+    Ok(ProxyHttpResponse {
+        status: status.as_u16(),
+        status_message,
+        headers,
+        body_b64: base64::engine::general_purpose::STANDARD.encode(bytes),
+        body_text: Some(body_text),
+    })
+}
+
+// ---------------------------------------------------------------- 封面取回 / 在线下载
+
+/// 取回远程图片字节（cover://online/{token} 路由用；失败返回 Err → 404）
+pub fn fetch_image(url: &str, headers: &[(String, String)]) -> Result<Vec<u8>, String> {
+    validate_proxy_url(url)?;
+    let mut r = bridge_client().get(url).timeout(Duration::from_secs(20));
+    for (k, v) in headers {
+        r = r.header(k.as_str(), v);
+    }
+    let resp = r
+        .send()
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| format!("封面请求失败: {e}"))?;
+    let mut bytes = Vec::new();
+    resp.take(IMAGE_CAP)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("封面读取失败: {e}"))?;
+    Ok(bytes)
+}
+
+/// 清理文件名：剥掉路径分隔符与不可见控制字符，防目录穿越（下载目标由前端
+/// 通过系统对话框选择目录后传入，文件名按「歌手 - 歌名」拼接，仍需兜底消毒）
+fn sanitize_file_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .filter(|c| !matches!(c, '/' | '\\' | ':' | '\0' | '\n' | '\r'))
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.').trim().to_string();
+    if trimmed.is_empty() {
+        "download".to_string()
+    } else {
+        trimmed.chars().take(180).collect()
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadProgress {
+    pub downloaded: u64,
+    pub total: u64,
+}
+
+/// 流式下载在线文件到指定目录（进度经 `online:download-progress` 事件，200ms 节流）。
+/// 失败时清理半成品文件。
+pub fn download_file(
+    app: &AppHandle,
+    url: &str,
+    headers: &[(String, String)],
+    dir: &str,
+    file_name: &str,
+) -> Result<String, String> {
+    validate_proxy_url(url)?;
+    validate_headers(headers)?;
+    let dest = PathBuf::from(dir).join(sanitize_file_name(file_name));
+    let mut r = bridge_client()
+        .get(url)
+        .timeout(Duration::from_secs(3600));
+    let mut has_ua = false;
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("user-agent") {
+            has_ua = true;
+        }
+        r = r.header(k.as_str(), v);
+    }
+    if !has_ua {
+        r = r.header("User-Agent", UA_DESKTOP);
+    }
+    let mut resp = r
+        .send()
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| format!("下载请求失败: {e}"))?;
+    let total = resp.content_length().unwrap_or(0);
+    let mut file = std::fs::File::create(&dest).map_err(|e| format!("创建文件失败: {e}"))?;
+    let mut downloaded: u64 = 0;
+    let mut last_emit = Instant::now();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = resp
+            .read(&mut buf)
+            .map_err(|e| format!("下载中断: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        use std::io::Write;
+        file.write_all(&buf[..n])
+            .and_then(|_| file.flush())
+            .map_err(|e| format!("写入文件失败: {e}"))?;
+        downloaded += n as u64;
+        if last_emit.elapsed() >= Duration::from_millis(200) {
+            last_emit = Instant::now();
+            let _ = app.emit(
+                DOWNLOAD_PROGRESS_EVENT,
+                DownloadProgress { downloaded, total },
+            );
+        }
+    }
+    let _ = app.emit(DOWNLOAD_PROGRESS_EVENT, DownloadProgress { downloaded, total });
+    log::info!("在线下载完成: {} ({downloaded} bytes)", dest.display());
+    Ok(dest.display().to_string())
+}
+
+// ---------------------------------------------------------------- 测试
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_script_header_meta() {
+        let script = r#"/**
+ * @name 测试音乐源
+ * @description 我只是一个测试音乐源哦
+ * @version 1.0.0
+ * @author xxx
+ * @homepage http://xxx
+ */
+const { EVENT_NAMES, request, on, send } = globalThis.lx
+on(EVENT_NAMES.request, () => { return Promise.reject(new Error('e')) })
+"#;
+        let meta = parse_script_meta(script);
+        assert_eq!(meta.name, "测试音乐源");
+        assert_eq!(meta.description.as_deref(), Some("我只是一个测试音乐源哦"));
+        assert_eq!(meta.version.as_deref(), Some("1.0.0"));
+        assert_eq!(meta.author.as_deref(), Some("xxx"));
+        assert_eq!(meta.homepage.as_deref(), Some("http://xxx"));
+    }
+
+    #[test]
+    fn script_meta_defaults_and_no_header() {
+        let meta = parse_script_meta("const a = 1");
+        assert_eq!(meta.name, "未命名音源");
+        assert_eq!(meta, ScriptMeta { name: "未命名音源".into(), ..Default::default() });
+        // 字段缺省可删注释行
+        let meta2 = parse_script_meta("/**\n * @name 只有名字\n */\nconst a = 1");
+        assert_eq!(meta2.name, "只有名字");
+        assert!(meta2.description.is_none());
+        // 冒号分隔容忍
+        let meta3 = parse_script_meta("/**\n * @version: 2.1\n */");
+        assert_eq!(meta3.version.as_deref(), Some("2.1"));
+    }
+
+    #[test]
+    fn relaxes_single_quote_json() {
+        let raw = "{'A':'x','B':'say \"hi\"','C':'','N':123,'arr':[{'K':'v'}]}";
+        let fixed = relax_single_quotes(raw);
+        let v: serde_json::Value = serde_json::from_str(&fixed).expect("转换后应为合法 JSON");
+        assert_eq!(v["A"], "x");
+        assert_eq!(v["B"], "say \"hi\"");
+        assert_eq!(v["C"], "");
+        assert_eq!(v["N"], 123);
+        assert_eq!(v["arr"][0]["K"], "v");
+    }
+
+    #[test]
+    fn kw_fixture_parses() {
+        // 依据 2026-12 实测响应裁剪的关键字段形态（单引号伪 JSON + DURATION 为字符串秒）
+        let raw = r"{'HIT':'3575','PN':'0','RN':'1','SHOW':'1','TOTAL':'3575','abslist':[{'AARTIST':'Jay&nbsp;Chou','ALBUM':'叶惠美','ALBUMID':'1293','ARTIST':'周杰伦','COPYRIGHT':'0','DURATION':'269','MUSICRID':'MUSIC_228908','NAME':'晴天','web_albumpic_short':'90/33/25.jpg'}]}";
+        let v: serde_json::Value =
+            serde_json::from_str(&relax_single_quotes(raw)).expect("伪 JSON 转换后应可解析");
+        let list = v.get("abslist").and_then(|x| x.as_array()).unwrap();
+        let item = &list[0];
+        let rid = get_str(item, "MUSICRID").unwrap();
+        assert_eq!(rid.strip_prefix("MUSIC_").unwrap(), "228908");
+        assert_eq!(get_str(item, "NAME").unwrap(), "晴天");
+        assert_eq!(unescape_entities(&get_str(item, "AARTIST").unwrap()), "Jay Chou");
+        assert_eq!(get_str(item, "DURATION").and_then(|s| s.parse::<i64>().ok()), Some(269));
+    }
+
+    #[test]
+    fn kg_fixture_parses() {
+        // 依据 2026-12 实测响应：FileHash/Image({size} 占位)/Duration 秒
+        let raw = r#"{"status":1,"error_code":0,"data":{"total":480,"lists":[{"FileHash":"48C685F679FFC7CF08B8A8341CA9DB44","SongName":"晴天","SingerName":"蓝心羽","AlbumID":"79360569","AlbumName":"网瘾少女叽","Duration":176,"Image":"http://imge.kugou.com/stdmusic/{size}/20231016/a.jpg"}]}}"#;
+        let v: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let item = &v.pointer("/data/lists").unwrap()[0];
+        let hash = get_str(item, "FileHash").unwrap().to_ascii_lowercase();
+        assert_eq!(hash, "48c685f679ffc7cf08b8a8341ca9db44");
+        assert_eq!(
+            get_str(item, "Image").unwrap().replace("{size}", "480"),
+            "http://imge.kugou.com/stdmusic/480/20231016/a.jpg"
+        );
+        assert_eq!(item["Duration"].as_i64(), Some(176));
+    }
+
+    #[test]
+    fn tx_fixture_parses() {
+        // 依据 2026-12 实测响应（旧版 client_search_cp 格式）
+        let raw = r#"{"code":0,"data":{"song":{"curnum":3,"curpage":1,"list":[{"songmid":"0039MnYb0qxYhV","songname":"晴天","interval":269,"albummid":"000MkMni19ClKG","albumname":"叶惠美","media_mid":"003Qui1q2u1Zho","singer":[{"id":4558,"mid":"0025NhlN2yWrP4","name":"周杰伦"}]}]}}}"#;
+        let v: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let item = &v.pointer("/data/song/list").unwrap()[0];
+        assert_eq!(get_str(item, "songmid").unwrap(), "0039MnYb0qxYhV");
+        assert_eq!(item["singer"][0]["name"], "周杰伦");
+        assert_eq!(item["interval"].as_i64(), Some(269));
+    }
+
+    #[test]
+    fn wy_fixture_parses() {
+        // 依据 2026-12 实测响应（/api/search/get/web：duration 毫秒，album 无 picUrl）
+        let raw = r#"{"result":{"songs":[{"id":186016,"name":"晴天","duration":269332,"artists":[{"id":6452,"name":"周杰伦"}],"album":{"id":18918,"name":"叶惠美","picUrl":null}}],"songCount":100}}"#;
+        let v: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let item = &v.pointer("/result/songs").unwrap()[0];
+        assert_eq!(item["id"].as_i64(), Some(186016));
+        assert_eq!(item["duration"].as_i64(), Some(269332));
+    }
+
+    #[test]
+    fn sanitize_file_name_strips_traversal() {
+        assert_eq!(sanitize_file_name("../../etc/passwd"), "etcpasswd");
+        assert_eq!(sanitize_file_name("a/b\\c:d"), "abcd");
+        assert_eq!(sanitize_file_name("..hidden.."), "hidden");
+        assert_eq!(sanitize_file_name("  "), "download");
+        assert_eq!(sanitize_file_name(""), "download");
+        assert_eq!(sanitize_file_name("周杰伦 - 晴天.flac"), "周杰伦 - 晴天.flac");
+    }
+
+    #[test]
+    fn proxy_token_format_is_validated() {
+        // scheme::parse_remote_token 校验 24 位十六进制；这里确保生成格式一致
+        let token = register_proxy_target(
+            "https://example.com/a.mp3".to_string(),
+            vec![("Referer".to_string(), "https://example.com/".to_string())],
+        )
+        .unwrap();
+        assert_eq!(token.len(), 24);
+        assert!(token.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(proxy_target(&token).is_some());
+        assert!(proxy_target("非token").is_none());
+        release_proxy_target(&token);
+        assert!(proxy_target(&token).is_none());
+        // 非 http(s) 地址拒绝登记
+        assert!(register_proxy_target("file:///etc/passwd".to_string(), vec![]).is_err());
+    }
+}

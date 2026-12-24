@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { open as openDialog } from '@tauri-apps/plugin-dialog'
+import { openUrl } from '@tauri-apps/plugin-opener'
 import { getVersion } from '@tauri-apps/api/app'
 import { DatabaseIcon as HardDriveBold } from '@solar-icons/vue/bold/database'
+import { GlobeIcon as GlobeBold } from '@solar-icons/vue/bold/globe'
 import { MagnifierIcon as SearchBold } from '@solar-icons/vue/bold/magnifier'
 import { PaletteIcon as PaletteBold } from '@solar-icons/vue/bold/palette'
 import { PlayIcon as PlayBold } from '@solar-icons/vue/bold/play'
@@ -10,6 +12,7 @@ import { MusicNote2Icon as MusicNoteBold } from '@solar-icons/vue/bold/music-not
 import { SettingsIcon as SettingsBold } from '@solar-icons/vue/bold/settings'
 import { SubtitlesIcon as SubtitlesBold } from '@solar-icons/vue/bold/subtitles'
 import { VerifiedCheckIcon as Check } from '@solar-icons/vue/linear/verified-check'
+import { AddIcon as Plus } from '@solar-icons/vue/linear/add'
 import { FolderOpenIcon as FolderOpen } from '@solar-icons/vue/linear/folder-open'
 import { GlobeIcon as Globe } from '@solar-icons/vue/linear/globe'
 import { InfoCircleIcon as InfoCircle } from '@solar-icons/vue/linear/info-circle'
@@ -26,6 +29,7 @@ import { SettingsIcon as Settings } from '@solar-icons/vue/linear/settings'
 import { SubtitlesIcon as Subtitles } from '@solar-icons/vue/linear/subtitles'
 import { TrashBin2Icon as Trash2 } from '@solar-icons/vue/linear/trash-bin-2'
 import { useLibraryStore } from '@/stores/library'
+import { useOnlineSourcesStore } from '@/stores/onlineSources'
 import { useTheme, type ThemeMode } from '@/composables/useTheme'
 import { useThemeColor } from '@/composables/useThemeColor'
 import { toast } from '@/composables/useToast'
@@ -90,8 +94,8 @@ const { themeColor, presets, setThemeColor } = useThemeColor()
 const player = usePlayerStore()
 const { t, locale } = useI18n()
 
-// ---- 锚点目录：六个分类纵向铺开；顶部目录点击滚动跳转，滚动时反向高亮当前分区 ----
-const CATEGORY_IDS = ['library', 'appearance', 'playback', 'audio', 'search', 'lyrics', 'general'] as const
+// ---- 锚点目录：七个分类纵向铺开；顶部目录点击滚动跳转，滚动时反向高亮当前分区 ----
+const CATEGORY_IDS = ['library', 'online', 'appearance', 'playback', 'audio', 'search', 'lyrics', 'general'] as const
 /** 与 NavRoute.section 同源（types.ts SettingsSectionId）：别处跳转设置页时按分区滚动 */
 type CategoryId = SettingsSectionId
 const SECTION_ID_PREFIX = 'settings-section-'
@@ -113,6 +117,7 @@ function scrollToSection(id: CategoryId, smooth = true) {
 
 const categories = computed(() => [
   { id: 'library' as const, icon: HardDrive, iconActive: HardDriveBold, label: t('settings.library'), desc: t('settings.libraryDesc') },
+  { id: 'online' as const, icon: Globe, iconActive: GlobeBold, label: t('settings.online'), desc: t('settings.onlineDesc') },
   { id: 'appearance' as const, icon: Palette, iconActive: PaletteBold, label: t('settings.appearance'), desc: t('settings.appearanceDesc') },
   { id: 'playback' as const, icon: Play, iconActive: PlayBold, label: t('settings.playback'), desc: t('settings.playbackDesc') },
   { id: 'audio' as const, icon: MusicNote, iconActive: MusicNoteBold, label: t('settings.audio'), desc: t('settings.audioDesc') },
@@ -196,6 +201,122 @@ onMounted(() => {
     })
     .catch(() => {})
 })
+
+// ---- 在线音源（洛雪协议脚本管理，见 stores/onlineSources.ts）----
+const onlineStore = useOnlineSourcesStore()
+const importOpen = ref(false)
+const importUrl = ref('')
+const importText = ref('')
+const importing = ref(false)
+
+onMounted(() => {
+  void onlineStore.init()
+})
+
+function openImport() {
+  importUrl.value = ''
+  importText.value = ''
+  importOpen.value = true
+}
+
+/** 状态徽标：就绪（脚本已 inited）/ 加载中 / 失败 */
+function scriptStatus(id: number): 'ready' | 'loading' | 'error' | 'disabled' {
+  const s = onlineStore.scripts.find((x) => x.id === id)
+  if (!s?.enabled) return 'disabled'
+  return onlineStore.statusByScript.get(id) ?? 'loading'
+}
+
+/** 脚本支持的源摘要（酷我 128k/320k · QQ …） */
+function scriptSourcesSummary(id: number): string {
+  const sources = onlineStore.sourcesByScript.get(id)
+  if (!sources) return ''
+  const labels: Record<string, string> = { kw: '酷我', kg: '酷狗', tx: 'QQ', wy: '网易云', mg: '咪咕', local: '本地' }
+  return Object.entries(sources)
+    .filter(([key, info]) => key !== 'local' && info?.actions?.includes('musicUrl'))
+    .map(([key, info]) => `${labels[key] ?? key}${info.qualitys?.length ? ` ${info.qualitys.join('/')}` : ''}`)
+    .join(' · ')
+}
+
+async function doImportUrl() {
+  const url = importUrl.value.trim()
+  if (!url) return
+  importing.value = true
+  try {
+    const s = await api.sourceScriptImportUrl(url)
+    toast(t('online.imported', { name: s.name }), 'info')
+    importOpen.value = false
+    await onlineStore.reload()
+  } catch (err) {
+    toast(errorText(err), 'error')
+  } finally {
+    importing.value = false
+  }
+}
+
+async function doImportText() {
+  const text = importText.value.trim()
+  if (!text) return
+  importing.value = true
+  try {
+    const s = await api.sourceScriptImportText(text)
+    toast(t('online.imported', { name: s.name }), 'info')
+    importOpen.value = false
+    await onlineStore.reload()
+  } catch (err) {
+    toast(errorText(err), 'error')
+  } finally {
+    importing.value = false
+  }
+}
+
+async function doImportFile() {
+  importing.value = true
+  try {
+    const path = await openDialog({
+      multiple: false,
+      directory: false,
+      filters: [{ name: 'JavaScript', extensions: ['js', 'txt', 'json'] }],
+    })
+    if (!path || typeof path !== 'string') return
+    const s = await api.sourceScriptImportFile(path)
+    toast(t('online.imported', { name: s.name }), 'info')
+    importOpen.value = false
+    await onlineStore.reload()
+  } catch (err) {
+    toast(errorText(err), 'error')
+  } finally {
+    importing.value = false
+  }
+}
+
+async function toggleScriptEnabled(s: { id: number; enabled: boolean }) {
+  try {
+    await api.sourceScriptSetEnabled(s.id, !s.enabled)
+    await onlineStore.reload()
+  } catch (err) {
+    toast(errorText(err), 'error')
+  }
+}
+
+function removeScript(s: { id: number; name: string }) {
+  confirmDialog({
+    title: t('online.removeTitle'),
+    message: t('online.removeMessage', { name: s.name }),
+    danger: true,
+    confirmText: t('common.delete'),
+  })
+    .then(async (ok) => {
+      if (!ok) return
+      await api.sourceScriptRemove(s.id)
+      await onlineStore.reload()
+      toast(t('online.removed', { name: s.name }), 'info')
+    })
+    .catch((err) => toast(errorText(err), 'error'))
+}
+
+function openHomepage(s: { homepage: string | null }) {
+  if (s.homepage && /^https?:\/\//.test(s.homepage)) void openUrl(s.homepage).catch(() => {})
+}
 
 // ---- 快捷键（应用内 + 全局，见 useShortcuts.ts）----
 const appShortcuts = useShortcuts()
@@ -1342,6 +1463,106 @@ const showWebdavLimits = computed(() => showWebdav.value || library.sources.some
           </div>
         </section>
 
+      <!-- ===== 在线音源 ===== -->
+        <section :id="`settings-section-online`" data-settings-section="online" class="mt-14 scroll-mt-4">
+          <header data-stagger class="mb-5 flex items-center gap-3.5">
+            <div class="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-violet-50 text-violet-500 dark:bg-violet-500/10 dark:text-violet-300">
+              <Globe class="h-5 w-5" />
+            </div>
+            <div class="min-w-0 flex-1">
+              <h2 class="text-lg font-semibold text-zinc-900 dark:text-zinc-50">{{ t('settings.online') }}</h2>
+              <p class="mt-0.5 text-xs text-zinc-400">{{ t('settings.onlineDesc') }}</p>
+            </div>
+            <BaseButton size="sm" :icon="Plus" :loading="importing" :disabled="importing" @click="openImport">
+              {{ t('online.import') }}
+            </BaseButton>
+          </header>
+
+          <div class="space-y-6">
+            <!-- 脚本列表 -->
+            <section>
+              <div class="space-y-2">
+                <div
+                  v-for="s in onlineStore.scripts"
+                  :key="s.id"
+                  class="rounded-2xl shadow-sm hover-accent-border border border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-900"
+                >
+                  <div class="flex items-center gap-3">
+                    <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-zinc-100 text-zinc-500 dark:bg-zinc-800 dark:text-zinc-400">
+                      <Globe class="h-4.5 w-4.5" />
+                    </div>
+                    <div class="min-w-0 flex-1">
+                      <div class="flex items-center gap-2">
+                        <p class="min-w-0 truncate text-sm font-medium text-zinc-800 dark:text-zinc-100">{{ s.name }}</p>
+                        <span v-if="s.version" class="shrink-0 rounded bg-zinc-100 px-1.5 py-0.5 text-[10px] text-zinc-500 dark:bg-zinc-800 dark:text-zinc-400">{{ s.version }}</span>
+                        <!-- 状态徽标：就绪 / 加载中 / 失败（禁用时不显示） -->
+                        <span
+                          v-if="scriptStatus(s.id) === 'ready'"
+                          class="shrink-0 rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] text-emerald-600 dark:bg-emerald-500/10 dark:text-emerald-400"
+                        >{{ t('online.statusReady') }}</span>
+                        <span
+                          v-else-if="scriptStatus(s.id) === 'loading'"
+                          class="shrink-0 rounded bg-zinc-100 px-1.5 py-0.5 text-[10px] text-zinc-400 dark:bg-zinc-800"
+                        >{{ t('online.statusLoading') }}</span>
+                        <span
+                          v-else-if="scriptStatus(s.id) === 'error'"
+                          class="shrink-0 rounded bg-red-50 px-1.5 py-0.5 text-[10px] text-red-500 dark:bg-red-500/10 dark:text-red-400"
+                        >{{ t('online.statusError') }}</span>
+                      </div>
+                      <div class="mt-1 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-zinc-400">
+                        <span v-if="s.author" class="shrink-0">{{ s.author }}</span>
+                        <span v-if="scriptSourcesSummary(s.id)" class="min-w-0 truncate" v-tooltip="scriptSourcesSummary(s.id)">{{ scriptSourcesSummary(s.id) }}</span>
+                        <span v-if="s.description" class="min-w-0 truncate">{{ s.description }}</span>
+                        <button
+                          v-if="s.homepage && /^https?:\/\//.test(s.homepage)"
+                          type="button"
+                          class="shrink-0 text-violet-500 hover:underline"
+                          @click="openHomepage(s)"
+                        >{{ t('online.homepage') }}</button>
+                      </div>
+                    </div>
+                    <div class="flex shrink-0 items-center gap-1">
+                      <BaseButton
+                        variant="ghost"
+                        size="xs"
+                        :disabled="!s.updateUrl"
+                        v-tooltip="s.updateUrl ? t('online.updateFromUrl', { url: s.updateUrl }) : ''"
+                        @click="s.updateUrl && ((importUrl = s.updateUrl), doImportUrl())"
+                      >
+                        {{ t('online.update') }}
+                      </BaseButton>
+                      <BaseSwitch :model-value="s.enabled" size="sm" @update:model-value="() => toggleScriptEnabled(s)" />
+                      <BaseButton
+                        variant="ghost"
+                        tone="danger"
+                        size="xs"
+                        :icon="Trash2"
+                        v-tooltip="t('common.remove')"
+                        :aria-label="t('common.remove')"
+                        @click="removeScript(s)"
+                      />
+                    </div>
+                  </div>
+                </div>
+                <div
+                  v-if="!onlineStore.scripts.length"
+                  class="rounded-xl border border-dashed border-zinc-200 p-6 text-center text-sm text-zinc-400 dark:border-zinc-700"
+                >
+                  {{ t('online.emptyScripts') }}
+                </div>
+              </div>
+            </section>
+
+            <!-- 免责说明 -->
+            <section>
+              <div class="rounded-xl bg-zinc-50 p-4 text-xs leading-relaxed text-zinc-400 dark:bg-zinc-800/50">
+                <p>{{ t('online.disclaimerLine1') }}</p>
+                <p class="mt-1">{{ t('online.disclaimerLine2') }}</p>
+              </div>
+            </section>
+          </div>
+        </section>
+
       <!-- ===== 外观 ===== -->
 
         <section :id="`settings-section-appearance`" data-settings-section="appearance" class="mt-14 scroll-mt-4">
@@ -1819,5 +2040,50 @@ const showWebdavLimits = computed(() => showWebdav.value || library.sources.some
       @close="mergedDialogOpen = false"
       @unmerged="onUnmerged"
     />
+
+    <!-- 导入音源脚本弹窗：在线链接 / 粘贴文本 / 本地文件（三者任选其一） -->
+    <BaseModal :open="importOpen" :title="t('online.importTitle')" @close="importOpen = false">
+      <div class="space-y-4">
+        <div>
+          <p class="mb-1.5 text-xs text-zinc-500">{{ t('online.importUrlLabel') }}</p>
+          <div class="flex items-center gap-2">
+            <BaseInput
+              v-model="importUrl"
+              :placeholder="t('online.importUrlPlaceholder')"
+              class="flex-1"
+              @keydown.enter="doImportUrl"
+            />
+            <BaseButton :loading="importing" :disabled="importing || !importUrl.trim()" @click="doImportUrl">
+              {{ t('online.importGo') }}
+            </BaseButton>
+          </div>
+        </div>
+        <div class="flex items-center gap-3 text-xs text-zinc-300 dark:text-zinc-600">
+          <div class="h-px flex-1 bg-zinc-100 dark:bg-zinc-800"></div>
+          {{ t('online.importOr') }}
+          <div class="h-px flex-1 bg-zinc-100 dark:bg-zinc-800"></div>
+        </div>
+        <div>
+          <p class="mb-1.5 text-xs text-zinc-500">{{ t('online.importTextLabel') }}</p>
+          <BaseTextarea v-model="importText" :placeholder="t('online.importTextPlaceholder')" :rows="6" class="w-full" />
+          <div class="mt-2 flex items-center justify-between gap-3">
+            <BaseButton
+              variant="outline"
+              size="sm"
+              :icon="FolderOpen"
+              :loading="importing"
+              :disabled="importing"
+              @click="doImportFile"
+            >
+              {{ t('online.importFile') }}
+            </BaseButton>
+            <BaseButton :loading="importing" :disabled="importing || !importText.trim()" @click="doImportText">
+              {{ t('online.importTextGo') }}
+            </BaseButton>
+          </div>
+        </div>
+        <p class="text-xs leading-relaxed text-zinc-400">{{ t('online.importHint') }}</p>
+      </div>
+    </BaseModal>
   </div>
 </template>

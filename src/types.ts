@@ -297,6 +297,7 @@ export type ViewName =
   | 'settings'
   | 'stats'
   | 'folder'
+  | 'online'
 
 /** 设置页分区 id（与 SettingsView 顶部目录/锚点一致） */
 export type SettingsSectionId =
@@ -307,6 +308,7 @@ export type SettingsSectionId =
   | 'search'
   | 'lyrics'
   | 'general'
+  | 'online'
 
 export interface NavRoute {
   view: ViewName
@@ -392,4 +394,84 @@ export interface ReleaseInfo {
   sha256Url: string | null
   /** 临时目录中已下载且校验一致的安装包路径；存在时直接进「待安装」态（可能缺省） */
   installerPath?: string | null
+}
+
+// ---------------------------------------------------------------- 在线音源（洛雪协议兼容，见 src-tauri/src/online.rs）
+
+/** 平台代码（与洛雪口径一致）；mg 暂无搜索（公开接口风控），脚本仍可解析其播放地址 */
+export type OnlinePlatform = 'kw' | 'kg' | 'tx' | 'wy' | 'mg'
+
+/** 在线搜索结果（Rust online::OnlineSearchResult 的 TS 镜像） */
+export interface OnlineSearchResult {
+  platform: string
+  /** 平台内主键：kw=rid / kg=hash / tx=songmid / wy=歌曲 id */
+  songmid: string
+  name: string
+  singer: string
+  album: string | null
+  /** 远端封面 URL（已登记 token 后经 cover://online/{token} 加载） */
+  albumPic: string | null
+  durationMs: number | null
+  /** 已构造好的洛雪 musicInfo 对象（含各平台兼容别名），原样传给音源脚本 */
+  musicInfo: Record<string, unknown>
+}
+
+export interface OnlineSearchError {
+  platform: string
+  message: string
+}
+
+export interface OnlineSearchOutcome {
+  results: OnlineSearchResult[]
+  errors: OnlineSearchError[]
+}
+
+/** 已导入的音源脚本条目（不含脚本原文，原文经 sourceScriptGetScript 单独取） */
+export interface SourceScript {
+  id: number
+  name: string
+  description: string | null
+  author: string | null
+  version: string | null
+  homepage: string | null
+  /** 在线导入时的来源链接（用于更新） */
+  updateUrl: string | null
+  enabled: boolean
+  createdAt: number
+  updatedAt: number
+}
+
+/** 脚本上报的源信息（inited 事件，经洛雪白名单过滤后） */
+export interface OnlineSourceInfo {
+  name?: string
+  actions: string[]
+  qualitys: string[]
+}
+
+/** 脚本解析出的播放地址已登记为代理 token（music://remote/{token}） */
+export interface ResolvedOnlineUrl {
+  url: string
+  quality: string
+  platform: string
+}
+
+/**
+ * 播放队列中的在线曲目。刻意 extends Track（所有库字段给中性值）：
+ * 队列/播放条/播放页组件按 Track 消费即可兼容（albumId=null 走占位封面，
+ * fav/hasLyrics=false 等），只有取流与统计路径按 kind==='online' 分支。
+ */
+export interface OnlineTrack extends Track {
+  kind: 'online'
+  /** 平台代码：kw/kg/tx/wy/mg */
+  platform: string
+  /** 平台内主键（kw=rid / kg=hash / tx=songmid / wy=歌曲 id） */
+  songmid: string
+  /** 封面代理 token（cover://online/{token}；null = 无封面） */
+  coverToken: string | null
+  /** 原样传给音源脚本的 musicInfo（Rust 侧构造，含各平台兼容别名） */
+  musicInfo: Record<string, unknown>
+}
+
+export function isOnlineTrack(t: Track | OnlineTrack | null | undefined): t is OnlineTrack {
+  return !!t && (t as OnlineTrack).kind === 'online'
 }

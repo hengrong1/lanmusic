@@ -18,6 +18,7 @@ import type {
   ListenTopItem,
   FolderItem,
   NowPlayingMeta,
+  OnlineSearchOutcome,
   Page,
   Playlist,
   QrcLine,
@@ -26,6 +27,7 @@ import type {
   RemovedTrack,
   ScanHistoryItem,
   Source,
+  SourceScript,
   Track,
   TrackQuery,
 } from '@/types'
@@ -221,4 +223,52 @@ export const api = {  // 来源管理
   // WebDAV（M3）
   webdavAddSource: (url: string, username: string, password: string, name?: string) =>
     invoke<Source>('webdav_add_source', { url, username, password, name }),
+
+  // ---------------------------------------------------------------- 在线音源（洛雪协议兼容）
+  /** 已导入的音源脚本列表（不含脚本原文） */
+  sourceScriptList: () => invoke<SourceScript[]>('source_script_list'),
+  /** 从文本导入脚本（头部注释解析元数据，见 online.rs::parse_script_meta） */
+  sourceScriptImportText: (text: string) =>
+    invoke<SourceScript>('source_script_import_text', { text }),
+  /** 在线导入：Rust 侧拉取 URL 后落库（规避跨域）；updateUrl 记录来源便于更新 */
+  sourceScriptImportUrl: (url: string) =>
+    invoke<SourceScript>('source_script_import_url', { url }),
+  /** 本地文件导入（文件读取在 Rust 侧完成） */
+  sourceScriptImportFile: (path: string) =>
+    invoke<SourceScript>('source_script_import_file', { path }),
+  /** 取脚本原文（Worker 初始化用） */
+  sourceScriptGetScript: (id: number) => invoke<string>('source_script_get_script', { id }),
+  sourceScriptRemove: (id: number) => invoke<void>('source_script_remove', { id }),
+  sourceScriptSetEnabled: (id: number, enabled: boolean) =>
+    invoke<void>('source_script_set_enabled', { id, enabled }),
+  /** 聚合搜索：kw/kg/tx/wy 四平台并发；逐平台失败进 errors 不影响其余 */
+  onlineSearch: (keyword: string, platforms: string[], limit?: number) =>
+    invoke<OnlineSearchOutcome>('online_search', {
+      keyword,
+      platforms,
+      limit: limit ?? null,
+    }),
+  /** 登记远程代理目标（播放地址/封面），返回 token（music://remote/{token}、cover://online/{token}） */
+  onlineProxyRegister: (url: string, headers: [string, string][]) =>
+    invoke<string>('online_proxy_register', { url, headers }),
+  onlineProxyRelease: (token: string) => invoke<void>('online_proxy_release', { token }),
+  /** 音源脚本网络桥：Worker 内 lx.request 的 HTTP 经此转发（reqwest，跟随 5 跳重定向） */
+  onlineProxyHttp: (req: {
+    url: string
+    method?: string
+    headers?: [string, string][]
+    bodyText?: string | null
+    bodyB64?: string | null
+    timeoutMs?: number | null
+  }) =>
+    invoke<{
+      status: number
+      statusMessage: string
+      headers: [string, string][]
+      bodyB64: string
+      bodyText: string | null
+    }>('online_proxy_http', { req }),
+  /** 下载在线文件到指定目录（流式落盘；进度经 online:download-progress 事件） */
+  onlineDownload: (url: string, headers: [string, string][], dir: string, fileName: string) =>
+    invoke<string>('online_download', { url, headers, dir, fileName }),
 }

@@ -3,9 +3,9 @@
 本地 + 局域网音乐播放器（桌面端）。技术栈：**Tauri 2 + Vue 3 + TypeScript + Rust + SQLite**。
 
 > 产品设计文档见 [docs/产品设计文档.md](docs/产品设计文档.md)。
-> 当前进度：**本地播放闭环 / 歌单 / 歌词 / 最近播放 / 托盘 / WebDAV 源已完成**，应用已进入稳定维护阶段。
+> 当前进度：**本地播放闭环 / 歌单 / 歌词 / 最近播放 / 托盘 / WebDAV 源已完成**，应用已进入稳定维护阶段；`feat/online-sources` 分支正在开发**在线音源**（洛雪协议兼容：搜索 / 播放 / 下载）。
 >
-> 主要能力：本地与 WebDAV 音乐库、歌词（外挂 .lrc / 内嵌）、歌单、文件夹视图、最近播放、均衡器与音量归一化、播放倍速与淡入淡出、睡眠定时器、系统级「正在播放」（SMTC / Now Playing / MPRIS）与全局媒体键、macOS 菜单栏歌词与 Touch Bar 歌词、专注模式、桌面歌词浮窗、封面缓存、Windows 任务栏缩略图控制、系统托盘、应用内更新（GitHub Releases）。
+> 主要能力：本地与 WebDAV 音乐库、歌词（外挂 .lrc / 内嵌）、歌单、文件夹视图、最近播放、均衡器与音量归一化、播放倍速与淡入淡出、睡眠定时器、系统级「正在播放」（SMTC / Now Playing / MPRIS）与全局媒体键、macOS 菜单栏歌词与 Touch Bar 歌词、专注模式、桌面歌词浮窗、封面缓存、Windows 任务栏缩略图控制、系统托盘、应用内更新（GitHub Releases）、在线音源（洛雪协议兼容，用户自行导入脚本）。
 
 ## 界面预览
 
@@ -90,6 +90,16 @@
 
 - **WebDAV 源**：PROPFIND 遍历、Range 拉文件头 1MB 解析标签、外挂 lrc/封面 URL 记录（设置页添加）；目录内无约定封面文件时，展示时再惰性拉取曲目**内嵌封面**；远端拉取失败会重试一次（429/401/403 不重试，见「故障排查」），仍失败则按文件名降级入库并标记「待补全」（下次扫描或「完整解析」重试）；来源可开「快速导入」跳过全部逐文件请求；**内嵌歌词按需读取**（按歌词来源优先级取用，外挂层级未命中才拉文件头部 1MB 解析 USLT/LYRICS）；密码存系统钥匙串且进程内缓存复用，数据库仅保存用户名
 - **远程流统一代理**：Rust 侧转发 Range（2MB 分块），凭证不出进程
+
+### M4 在线音源（洛雪协议兼容，`feat/online-sources` 分支）
+
+架构与洛雪音乐（LX Music）一致——**搜索是搜索、取链是取链**，应用本身不内置任何音源：
+
+- **在线搜索（内置元数据）**：侧栏「在线音乐」页，关键词并发搜索**酷我 / 酷狗 / QQ / 网易**四家平台的公开搜索接口（与未登录状态在官方页面可见的数据同源），拿回曲目元信息（歌名 / 歌手 / 专辑 / 时长 / 封面）；逐平台独立线程，任一平台失败不影响其余（失败原因单独展示）。咪咕公开搜索接口存在风控暂不接入，其播放地址仍可由脚本解析
+- **音源脚本（洛雪自定义源协议兼容）**：设置 → 音源，支持**在线链接导入 / 粘贴文本 / 本地文件**三种方式，脚本头部注释（`@name/@description/@author/@version/@homepage`）自动解析；脚本列表展示版本、作者、支持的平台与音质，可启停 / 删除 / 从来源链接更新。脚本在前端 **Worker 沙箱**内运行（`src/worker/sourceWorker.ts`）：无 DOM / 存储 / IPC，原生网络 API（fetch/XHR/WebSocket）已移除，只能经 `lx.request` 走 Rust 转发；`globalThis.lx` 兼容洛雪桌面版 API（`EVENT_NAMES` / `on` / `send` / `request` / `utils`：buffer、md5、aesEncrypt/aesDecrypt、rsaEncrypt、randomBytes、zlib inflate/deflate），请求返回值按洛雪 preload 同口径硬校验（http(s)、长度上限、lyric 结构）
+- **播放**：搜索结果一键播放 / 加入队列，走与洛雪相同的 `musicUrl` 解析链路（按平台路由到已就绪的脚本，音质可选 128k / 320k / flac / flac24bit，脚本不支持时自动降级到其声明的最高档）；解析出的直链经 Rust 代理（`music://remote/{token}`）转发 Range 流，规避 WebView 跨域，**播放地址不落盘不入库**；在线曲目进统一播放队列（播放条 / 队列面板 / 播放页通用），但不参与听歌统计、收藏与重启恢复（直链有时效，重启后不可还原）
+- **下载**：结果行「下载」按钮 → 系统保存对话框 → Rust 流式落盘（`online_download`，进度经 `online:download-progress` 事件，200ms 节流），文件名按「歌手 - 歌名.扩展名」消毒处理
+- **安全边界**：脚本装载失败（含初始化超时 30s、`inited` 未发送）会明确标记「失败」并不参与解析；多脚本装载互不影响（Worker 内 promise 链串行加载，独立作用域 + 独立 `lx` 实例）；解析结果按「脚本 | 平台 | 歌曲 | 音质」缓存 8 分钟并去重并发
 
 ### 支持的格式
 
@@ -187,10 +197,13 @@ powershell -ExecutionPolicy Bypass -File installer\build.ps1 -SkipBuild  # 跳�
 src/                       # Vue 3 前端
 ├── api/
 │   ├── commands.ts        # invoke 封装（与 Tauri 交互的唯一边界）
-│   └── scheme.ts          # music:// / cover:// URL 构建（按平台分流）
+│   └── scheme.ts          # music:// / cover:// / bg:// URL 构建（按平台分流）
 ├── stores/
 │   ├── player.ts          # 播放状态机：队列/模式/歌词/恢复/错误重试
-│   └── library.ts         # 库数据：来源/扫描进度/歌单/分页查询
+│   ├── library.ts         # 库数据：来源/扫描进度/歌单/分页查询
+│   └── onlineSources.ts   # 在线音源：脚本 Worker 生命周期/musicUrl 解析/代理登记
+├── worker/
+│   └── sourceWorker.ts    # 音源脚本沙箱（洛雪协议 lx API：Buffer/crypto/zlib/请求桥）
 ├── components/            # PlayerBar / TrackTable(虚拟滚动) / TrackPicker(选歌面板) / PlaylistEditDialog / AudioEffectsPanel / QueuePanel / NowPlayingView(容器+Np*布局拆件) ...
 ├── views/                 # Tracks / Albums / Artists / Playlist / Folder / Settings
 ├── composables/           # useNav / useTheme / useSkin / useAudioGraph(共享音频图:EQ+归一化+频谱) / useLoudness / useSleepTimer / useMediaControls / useSpectrum / useAmbient / useToast ...
@@ -215,6 +228,7 @@ src-tauri/                 # Rust 后端
     ├── fonts.rs           # Windows 系统字体枚举（DirectWrite）
     ├── keyring.rs         # WebDAV 凭证读写系统钥匙串
     ├── network.rs         # WebDAV 客户端（PROPFIND / 下载）
+    ├── online.rs          # 在线音源：平台公开搜索（kw/kg/tx/wy）/ 脚本存储 / 代理注册表 / 脚本网络桥 / 在线下载
     ├── updater.rs         # 应用内更新：GitHub Release 版本检查（自研，Inno Setup 打包配套）
     ├── global_shortcuts.rs # 应用内全局快捷键注册（设置页可配置）
     ├── media_controls.rs  # 全局媒体键（Windows，备选）：MediaPlayPause/TrackNext/TrackPrev/Stop → media-control 事件
@@ -275,6 +289,7 @@ src-tauri/                 # Rust 后端
 | 分组 | 命令 |
 |---|---|
 | 来源管理 | `add_local_source(path)` · `list_sources()` · `remove_source(id)` · `rescan_source(id, mode: auto\|full)` · `set_source_fast_import(id, enabled)` · `set_source_scan_subdirs(id, enabled)` · `webdav_add_source(url, username, password, name?)` |
+| 在线音源 | `source_script_list()` · `source_script_import_text(text)` · `source_script_import_url(url)` · `source_script_import_file(path)` · `source_script_get_script(id)` · `source_script_remove(id)` · `source_script_set_enabled(id, enabled)` · `online_search(keyword, platforms, limit?)`（kw/kg/tx/wy 并发，逐平台失败独立返回） · `online_proxy_register(url, headers)` / `online_proxy_release(token)`（远程代理登记，`music://remote/{token}` 与 `cover://online/{token}` 共用） · `online_proxy_http(req)`（脚本网络桥） · `online_download(url, headers, dir, file_name)` |
 | 曲库查询 | `query_tracks({view, refId, search, sort, page, pageSize, fields, pinyin})` · `query_albums(search, page, pageSize)` · `query_artists(search, page, pageSize)` · `query_folders(parent?)`（某目录下的直接子目录 + 各自曲目数） · `query_tracks_by_folder(folder?)`（某目录下的直属曲目） · `get_track(id)` · `get_tracks_by_ids(ids)` · `get_stream_url(id)` · `library_stats()` · `reveal_track(id)` · `remove_tracks(ids)`（从曲库移除，不删磁盘文件） · `list_removed_tracks()` / `clear_removed_tracks()`（移除记录） · `restore_removed_tracks(ids)`（还原到曲库） |
 | 歌单 | `playlist_list` · `playlist_create(name)` · `playlist_rename(id, name)` · `playlist_delete(id)` · `playlist_get_items(id, sort?)`（sort 同 query_tracks 的文本/时长值，空 = 加入时间倒序） · `playlist_add_tracks(id, trackIds)` · `playlist_remove_track(id, trackId)` · `playlist_remove_tracks(id, trackIds)` · `playlist_set_description(id, description)` · `playlist_cover(id)` · `playlist_reorder(id, trackIds)` |
 | 播放/歌词/喜欢 | `report_play(id)` · `report_listen(trackId, seconds, mode?)`（收听流水，实际秒数 + 播放模式） · `listen_stats_summary()`（汇总/独立数/首末收听） · `listen_top_tracks(kind: track\|artist\|album\|genre, range: week\|month\|all, limit?)` · `listen_daily(days?, granularity?: day\|week\|month)`（收听趋势） · `listen_hourly()` · `listen_heatmap()`（星期×小时） · `listen_streak()`（当前/最长连续天数） · `library_health()`（音乐库体检） · `scan_history_list()`（最近扫描） · `get_lyrics(id)` · `favorite_toggle(id, fav)` · `set_thumbbar_playing(playing)`（Windows 任务栏缩略图按钮图标同步） · `desktop_lyrics_set(enabled)`（桌面歌词浮窗开关） · `list_system_fonts()`（系统字体列表） · `set_prevent_sleep(prevent)`（播放时阻止系统休眠/锁屏） |
@@ -292,6 +307,7 @@ src-tauri/                 # Rust 后端
 | `scan:progress` | `{sourceId, phase: "enumerate"\|"parse", done, total, current}` | 扫描进度（enumerate 阶段 total 未知） |
 | `scan:done` | `{sourceId, added, updated, removed, ms}` | 扫描完成统计 |
 | `update:download-progress` | `{downloaded, total}` | 更新包下载进度（Rust 侧 200ms 节流；total 为 0 表示总量未知） |
+| `online:download-progress` | `{downloaded, total}` | 在线下载进度（Rust 侧 200ms 节流；total 为 0 表示总量未知） |
 | `scan:error` | `{sourceId, message}` | 扫描失败 |
 | `tray` | `"toggle"` \| `"prev"` \| `"next"` \| `"fav"` | 系统托盘菜单操作 / Windows 任务栏缩略图控制按钮 |
 | `media-control` | `{ action: "play" \| "pause" \| "playpause" \| "stop" \| "next" \| "prev" }`，或 `{ action: "seekto", positionMs }` | 系统播放控制：来自「系统正在播放」按钮 / 进度拖动（SMTC / Now Playing / MPRIS）或全局媒体键（仅 Windows）；前端 useMediaControls.ts 统一消费 |
@@ -323,6 +339,7 @@ SQLite（WAL 模式，外键开启），建表与列迁移见 `src-tauri/src/db.
 | `lrc_files` | 外挂歌词：`track_id` 主键；`path` 为本地路径（local）或完整 URL（webdav） |
 | `play_history` | 播放历史流水（听歌统计）：`track_id`（级联删除）、`played_at`、`seconds`（实际收听秒数，快进跳过不计）、`mode`（收听时的播放模式） |
 | `scan_history` | 扫描历史（音乐库体检）：`source_id`（级联删除）、`at`、`added` / `updated` / `removed`、`ms` 耗时 |
+| `source_scripts` | 在线音源脚本（洛雪协议，见 `online.rs`）：头部注释解析出的 `name/description/author/version/homepage`、`update_url`（在线导入来源，用于更新）、`script` 原文、`enabled` |
 | `app_settings` | KV 设置及内部标记（如封面缓存自愈版本号、封面缓存上限 `covers.max_mb`，默认 500） |
 
 ## 前端持久化（localStorage）
@@ -357,6 +374,7 @@ SQLite（WAL 模式，外键开启），建表与列迁移见 `src-tauri/src/db.
 | `lm.dialogBlur` | 弹窗背景模糊度 `none\|sm\|md\|lg` |
 | `lm.lyricPriority` | 歌词来源优先级顺序（如 `qrc,lrc,embedded`；同步写 SQLite 供 Rust 读取） |
 | `lm.bgImage` / `lm.bgBlur` | 自定义背景图协议文件名（bg-\<时间戳\>.\<ext\>）与模糊度（px） |
+| `lm.onlineQuality` | 在线音源默认音质（`128k/320k/flac/flac24bit`，默认 320k；脚本不支持时自动降级到其声明的最高档） |
 
 ## 安全设计
 
@@ -425,6 +443,7 @@ SQLite（WAL 模式，外键开启），建表与列迁移见 `src-tauri/src/db.
 ## 已知取舍
 
 - 局域网共享模式与设备发现不提供（历史实现见 git 记录）
+- 在线音源（`feat/online-sources`）：咪咕暂无搜索（公开接口风控）；在线曲目不支持歌词、收藏与听歌统计，重启后不恢复队列中的在线曲目（直链有时效）；洛雪脚本协议本身只有 `musicUrl/lyric/pic` 三个动作、没有搜索，因此搜索由应用内置的公开接口元数据承担；音质以脚本声明为准，不支持的高音质自动降级；在线导入脚本链接若托管在 GitHub Raw 等被墙域名，需要用户网络环境可达（可改用加速镜像链接）
 - WebDAV 标签解析基于文件头部 1MB（moov 在尾部的 M4A 可能缺时长）
 - WebDAV 内嵌封面同样只能读文件头部（先探 512KB，不中退到 2MB），封面块超大的文件取不到；有同级 `cover.jpg` 等约定文件时优先用它
 - 歌词为只读展示，不提供编辑器
@@ -436,8 +455,9 @@ SQLite（WAL 模式，外键开启），建表与列迁移见 `src-tauri/src/db.
 
 ## 免责声明
 
-- 本软件是一款**本地音乐播放器**，不提供、也不内置任何歌曲下载、在线搜索或音源服务；
-- 音乐文件、歌词、封面等内容均需用户**自行合法获取**，存放于本地磁盘或用户自建的 WebDAV 服务中——本软件只读取这些内容用于展示与播放，不参与任何内容的获取、下载与分发；
+- 本软件是一款**本地音乐播放器**，本身不内置任何音源脚本，也不内置任何歌曲的下载或取链逻辑；
+- 「在线音乐」搜索仅调用酷我 / 酷狗 / QQ / 网易等平台的**公开搜索接口**获取曲目元数据（与未登录状态在官方页面可见的数据同源），用于帮用户找到歌；播放与下载所用的音频地址**完全由用户自行导入的第三方音源脚本返回**——本软件所做的一切只是把歌名、艺人等信息传递给该脚本，若脚本返回了一个链接，本软件将认为这就是该歌曲的音频数据而进行使用，**无法校验其准确性与合法性**（与洛雪音乐自定义源机制的口径一致）；
+- 音乐文件、歌词、封面等版权内容均需用户**自行合法获取**——本软件不参与任何内容的获取、下载与分发行为本身，请仅导入你有权使用的音源脚本；
 - 使用本软件产生的一切行为及后果由用户**自行承担**，请遵守所在地区的法律法规，尊重音乐版权，支持正版；
 - 本项目仅供学习与技术交流使用，不得用于任何商业用途；若涉及内容侵害相关方权益，请告知，将配合处理并删除。
 
