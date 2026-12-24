@@ -3,6 +3,26 @@
 /* class 策略的深色模式 */
 @custom-variant dark (&:where(.dark, .dark *));
 
+/* ---- macOS 触控板回弹 ----
+   WKWebView 根滚动视图在列表滚到顶后继续向下拉动会整页「橡皮筋」回弹，把文档整体下移、
+   露出窗口底色（跟随系统外观的 windowBackgroundColor：暗色主题 + 浅色系统就是一条灰带）。
+   - 文档自身不滚动（桌面应用高度固定，各视图自己内部滚动）；
+   - overscroll-behavior: none 全局禁止滚动链：列表到边界即停，不把剩余滚动甩给根视图；
+   - html 底色跟 App 根容器一致，万一仍有残余回弹也只见主题底色而非系统灰。 */
+html,
+body {
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+* {
+  overscroll-behavior: none;
+}
+html {
+  background-color: #f4f4f5; /* zinc-100：与 App 根容器亮色底一致 */
+}
+
 :root {
   --accent: #1677ff;
   /* 主卡片表面色：侧栏 / 内容卡片 / 播放条共用。设置自定义背景图后（App.vue 给 html 挂
@@ -13,6 +33,7 @@
 html.dark {
   color-scheme: dark;
   --app-surface: #18181b;
+  background-color: #09090b; /* zinc-950：与 App 根容器暗色底一致 */
 }
 /* ---- 减弱动画（设置 → 外观 → 动效，useMotionPrefs）----
    把全部 CSS 过渡 / 动画压到瞬时：Vue <Transition> 仍能拿到 transitionend，
