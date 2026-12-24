@@ -1,13 +1,16 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
 import gsap from 'gsap'
 import { AltArrowDownIcon as ChevronDown } from '@solar-icons/vue/linear/alt-arrow-down'
 import { TuningIcon as Tuning } from '@solar-icons/vue/linear/tuning'
+import { FullScreenSquareIcon as Fullscreen } from '@solar-icons/vue/linear/full-screen-square'
+import { QuitFullScreenSquareIcon as ExitFullscreen } from '@solar-icons/vue/linear/quit-full-screen-square'
 import { usePlayerStore } from '@/stores/player'
 import { useAmbient } from '@/composables/useAmbient'
 import { useNowPlayingStyle } from '@/composables/useNowPlayingStyle'
 import { reduceMotion } from '@/composables/useMotionPrefs'
 import { openSettingsDialog } from '@/composables/useSettingsDialog'
+import { useFullscreen } from '@/composables/useFullscreen'
 import { IS_MAC } from '@/utils/platform'
 import { useI18n } from 'vue-i18n'
 import WindowControls from '@/components/WindowControls.vue'
@@ -47,6 +50,13 @@ function goEqSettings() {
   openSettingsDialog('audio')
 }
 
+/** 全屏切换（类似浏览器 F11）：图标随全屏状态在「进入/退出」间切换 */
+const { isFullscreen, toggleFullscreen, exitFullscreen } = useFullscreen()
+// 全屏属于播放页：收起播放页（组件卸载）时一并退出，避免全屏状态残留到其它页面
+onUnmounted(() => {
+  if (isFullscreen.value) void exitFullscreen()
+})
+
 // ---- 布局切换：装扮面板选中的预设映射到 stage 组件 ----
 const npStyle = useNowPlayingStyle()
 const stage = computed(() => (npStyle.value === 'stacked' ? NpStackedLayout : NpSideLayout))
@@ -61,7 +71,7 @@ const stage = computed(() => (npStyle.value === 'stacked' ? NpStackedLayout : Np
       class="np-fade flex h-14 shrink-0 items-center justify-between pl-4"
       :class="IS_MAC ? 'pr-3' : 'pr-0'"
     >
-      <!-- 左：macOS 自绘红绿灯 + 收起播放页；右：均衡器快捷钮 + Windows/Linux 窗口控制（其余空白仍为拖拽区） -->
+      <!-- 左：macOS 自绘红绿灯 + 收起播放页；右：均衡器快捷钮 + 全屏钮 + Windows/Linux 窗口控制（其余空白仍为拖拽区） -->
       <div class="flex h-full items-center gap-1">
         <TrafficLights v-if="IS_MAC" />
         <button
@@ -79,6 +89,14 @@ const stage = computed(() => (npStyle.value === 'stacked' ? NpStackedLayout : Np
           @click="goEqSettings"
         >
           <Tuning class="h-5 w-5" />
+        </button>
+        <button
+          class="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg text-white/70 transition hover:bg-white/10 hover:text-white"
+          v-tooltip="isFullscreen ? $t('nowPlaying.exitFullscreen') : $t('nowPlaying.fullscreen')"
+          @click="toggleFullscreen"
+        >
+          <ExitFullscreen v-if="isFullscreen" class="h-5 w-5" />
+          <Fullscreen v-else class="h-5 w-5" />
         </button>
         <WindowControls v-if="!IS_MAC" ambient />
       </div>

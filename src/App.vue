@@ -43,6 +43,7 @@ import { useMacMenuBar } from '@/composables/useMacMenuBar'
 import { useSettingsJump } from '@/composables/useSettingsJump'
 import { useSettingsDialog } from '@/composables/useSettingsDialog'
 import { useMvPlayer } from '@/composables/useMvPlayer'
+import { useFullscreen } from '@/composables/useFullscreen'
 import { useThemeColor } from '@/composables/useThemeColor'
 import { useBackground } from '@/composables/useBackground'
 import { bgUrl } from '@/api/scheme'
@@ -61,6 +62,8 @@ const library = useLibraryStore()
 const player = usePlayerStore()
 const nav = useNav()
 const mv = useMvPlayer()
+// 主窗口全屏状态（播放页顶栏全屏钮切换；Esc 先退出全屏再收起播放页）
+const { isFullscreen, exitFullscreen } = useFullscreen()
 // 快捷键：应用内快捷键表（设置 → 通用 → 快捷键）；全局快捷键在此初始化（事件分发 + 启动恢复）
 const shortcuts = useShortcuts()
 useGlobalShortcuts()
@@ -428,6 +431,11 @@ window.addEventListener('keydown', (e) => {
   if (document.querySelector('[data-dialog-panel]')) return
   if (e.key === 'Escape' && nowPlaying.value) {
     blurShortcutFocus()
+    // 全屏时 Esc 先退出全屏（对齐浏览器全屏习惯），再按一次才收起播放页
+    if (isFullscreen.value) {
+      void exitFullscreen()
+      return
+    }
     nowPlaying.value = false
     return
   }
