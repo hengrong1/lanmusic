@@ -419,7 +419,10 @@ function runShortcut(action: ShortcutAction) {
 
 window.addEventListener('keydown', (e) => {
   const target = e.target as HTMLElement
-  const typing = target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable
+  // 进度条/音量条等 range 滑块不是文字输入：Tab 聚焦在滑块上按空格仍应触发播放/暂停
+  const isRange = target.tagName === 'INPUT' && (target as HTMLInputElement).type === 'range'
+  const typing =
+    (target.tagName === 'INPUT' && !isRange) || target.tagName === 'TEXTAREA' || target.isContentEditable
   // 系统编辑键（Ctrl/Cmd + C/V/X/A/Z/Y）无条件放行：它们属于剪贴板/撤销基础设施，
   // 任何自定义快捷键都不该劫持。尤其 search 动作带 ignoresTyping——一旦被改成
   // Ctrl+V，输入框里的粘贴会被这里的 preventDefault 吞掉，表现为「Ctrl+V 没反应」。
