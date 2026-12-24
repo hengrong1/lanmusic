@@ -1,5 +1,6 @@
 import gsap from 'gsap'
 import { watch, type Ref } from 'vue'
+import { reduceMotion } from './useMotionPrefs'
 
 /**
  * 当 ready 变为真时，对容器内所有 [data-stagger] 元素做交错入场动画。
@@ -17,6 +18,11 @@ export function useStagger(root: Ref<HTMLElement | null>, ready: Ref<boolean>) {
       const els = el.querySelectorAll('[data-stagger]')
       // 元素太多时直接跳过：大量并发 tween 会造成明显卡顿（保持原样可见）
       if (!els.length || els.length > 40) {
+        played = true
+        return
+      }
+      // 减弱动画（设置 → 外观 → 动效）：不做交错入场，保持元素原样可见
+      if (reduceMotion.value) {
         played = true
         return
       }

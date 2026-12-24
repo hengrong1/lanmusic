@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { usePlayerStore } from '@/stores/player'
 import { useAmbient } from '@/composables/useAmbient'
 import { useSkin, useSpectrumMode } from '@/composables/useSkin'
+import { reduceMotion } from '@/composables/useMotionPrefs'
 import { ensureAnalyser, readSpectrum } from '@/composables/useSpectrum'
 import { coverUrl } from '@/api/scheme'
 import CoverImg from '@/components/CoverImg.vue'
@@ -183,9 +184,20 @@ onBeforeUnmount(() => stopLoops())
 <template>
   <div ref="coverBox" class="np-cover relative flex h-full min-w-0 w-full items-center justify-center">
     <!-- 氛围层：封面背后放大 + 模糊的同图光晕，垫出空间感；容器统一控透明度，img 自身淡入。
-         必须排在粒子画布之前（同为 z-auto 定位元素按 DOM 序绘制）：粒子是前景动效，画在氛围层之上 -->
+         必须排在粒子画布之前（同为 z-auto 定位元素按 DOM 序绘制）：粒子是前景动效，画在氛围层之上。
+         减弱动画（设置 → 外观 → 动效）：不挂这层大模糊（Intel 核显上最重的一层滤镜，部分 WebKit 在全局
+         过渡被压缩后还会丢掉 filter，露出一块未模糊的方形封面），改用无滤镜的径向渐变光晕代替 -->
     <div
-      v-if="player.current?.albumId != null"
+      v-if="reduceMotion && palette"
+      class="ambient-glow pointer-events-none absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full"
+      :style="{
+        width: `${ambientSide}px`,
+        height: `${ambientSide}px`,
+        background: `radial-gradient(closest-side, ${palette.accentSoft}, transparent 75%)`,
+      }"
+    ></div>
+    <div
+      v-else-if="player.current?.albumId != null"
       class="ambient-art pointer-events-none absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2"
       :style="{ width: `${ambientSide}px`, height: `${ambientSide}px` }"
     >
@@ -221,5 +233,9 @@ onBeforeUnmount(() => stopLoops())
 .ambient-art {
   opacity: 0.5;
   filter: blur(56px) saturate(1.35);
+}
+/* 减弱动画下的替代光晕：纯径向渐变，零滤镜 */
+.ambient-glow {
+  opacity: 0.7;
 }
 </style>

@@ -19,12 +19,18 @@ const props = withDefaults(
     size?: 'sm' | 'md' | 'lg'
     /** 面板顶部显示搜索框：选项多时按 label 过滤（艺人合并这类长列表用） */
     searchable?: boolean
+    /** 面板展开前触发（选项按需加载用，如设置页的艺人合并下拉：点开才去拉列表） */
+    beforeOpen?: () => void
+    /** 选项加载中：面板里显示加载中而不是「无数据」 */
+    loading?: boolean
   }>(),
   {
     placeholder: '',
     disabled: false,
     size: 'md',
     searchable: false,
+    beforeOpen: undefined,
+    loading: false,
   },
 )
 
@@ -61,6 +67,11 @@ const filteredOptions = computed(() => {
   return props.options.filter((o) => o.label.toLowerCase().includes(f))
 })
 
+/** 宽度稳定器（见模板 invisible sizer）只对短列表生效：选项很多时（艺人合并下拉可达上千条）
+    不再为每条选项渲染一个隐藏 span，否则仅打开设置页就会凭空多出上千个节点参与布局 */
+const SIZER_LIMIT = 60
+const sizerOptions = computed(() => (props.options.length > SIZER_LIMIT ? [] : props.options))
+
 /** 可聚焦的选项按钮（跳过 disabled），用于方向键在选项间移动焦点 */
 function optionButtons(): HTMLButtonElement[] {
   const all = panel.value?.querySelectorAll<HTMLButtonElement>('[data-option]')
@@ -71,6 +82,8 @@ function optionButtons(): HTMLButtonElement[] {
 
 async function openPanel() {
   if (props.disabled || open.value) return
+  // 展开前钩子：留给选项懒加载用（loading 会在下一帧前同步置真，面板先显示加载中）
+  props.beforeOpen?.()
   open.value = true
   filter.value = ''
   // 先按触发器位置出第一帧（避免面板闪现在左上角），渲染后量实际高度再翻转/收拢
@@ -270,7 +283,7 @@ onBeforeUnmount(() => {
         </span>
         <span aria-hidden="true" class="invisible col-start-1 row-start-1 min-w-0 truncate">{{ placeholderText }}</span>
         <span
-          v-for="(opt, i) in options"
+          v-for="(opt, i) in sizerOptions"
           :key="`sizer-${i}`"
           aria-hidden="true"
           class="invisible col-start-1 row-start-1 min-w-0 truncate"
@@ -335,7 +348,10 @@ onBeforeUnmount(() => {
             >
               {{ opt.label }}
             </button>
-            <p v-if="!filteredOptions.length" class="px-3 py-2 text-xs text-zinc-400">
+            <p v-if="loading" class="px-3 py-2 text-xs text-zinc-400">
+              {{ t('common.loading') }}
+            </p>
+            <p v-else-if="!filteredOptions.length" class="px-3 py-2 text-xs text-zinc-400">
               {{ t('common.noData') }}
             </p>
           </div>

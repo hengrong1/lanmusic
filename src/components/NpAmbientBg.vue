@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { useAmbient } from '@/composables/useAmbient'
+import { ambientBlobOn, reduceMotion } from '@/composables/useMotionPrefs'
 import type { AmbientPalette } from '@/utils/color'
 
 /**
@@ -34,9 +35,11 @@ watch(
 )
 
 function gradStyle(p: AmbientPalette | null) {
+  // 环境渐变直接铺到窗口底部：末尾保持 deep 不再压向 #09090b。
+  // 原先后 45% 一路降成近黑，专注模式隐藏播放条后底部 92px 露出的就是一段「黑带」，不像播放页背景。
   return {
     background: p
-      ? `linear-gradient(to bottom, ${p.glow} 0%, ${p.deep} 55%, #09090b 100%)`
+      ? `linear-gradient(to bottom, ${p.glow} 0%, ${p.deep} 55%, ${p.deep} 100%)`
       : 'linear-gradient(to bottom, #2e1065 0%, #09090b 55%, #09090b 100%)',
   }
 }
@@ -61,6 +64,7 @@ const accent = computed(() => palette.value?.accent ?? '#a78bfa')
          transform/opacity 全走合成器，动画本身不吃主线程 -->
     <div
       class="ambient-blob pointer-events-none absolute top-[-45%] left-1/2 z-20 h-[110%] w-[120%] -translate-x-1/2"
+      :class="[ambientBlobOn ? '' : 'ambient-blob-off', reduceMotion ? 'ambient-blob-lite' : '']"
       :style="{ background: `radial-gradient(ellipse 55% 55% at 50% 40%, ${accent}, transparent 72%)` }"
     ></div>
   </div>
@@ -72,6 +76,16 @@ const accent = computed(() => palette.value?.accent ?? '#a78bfa')
   filter: blur(40px);
   animation: ambient-drift 22s ease-in-out infinite alternate;
   will-change: transform, opacity;
+}
+/* 设置 → 外观 → 动效：关闭背景光斑（整块不显示） */
+.ambient-blob-off {
+  display: none;
+}
+/* 设置 → 外观 → 动效：减弱动画 —— 光斑定住不漂移，去掉全窗 40px 模糊
+   （radial-gradient 自身到 transparent 已是柔边，静态观感几乎无差） */
+.ambient-blob-lite {
+  animation: none;
+  filter: none;
 }
 @keyframes ambient-drift {
   0% {

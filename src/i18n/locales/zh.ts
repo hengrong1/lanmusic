@@ -45,7 +45,7 @@ export default {
     mediaKeys: '全局媒体键', mediaKeysEnable: '启用',
     mediaKeysDesc: '把键盘或耳机上的媒体键注册为系统级热键来控制播放。与「系统正在播放」互斥（开其一会自动关另一个）：它是常驻热键，应用不在播放时也会接管媒体键。',
     nowPlaying: '系统「正在播放」', nowPlayingEnable: '启用',
-    nowPlayingDesc: '在系统媒体浮层（音量条上方的控件）、锁屏与外设屏幕上显示当前歌曲、封面与进度，并响应系统的播放控制与进度拖动（Windows SMTC）。',
+    nowPlayingDesc: '在系统媒体浮层显示当前歌曲、封面与进度，并响应系统的播放控制与进度拖动（Windows 为任务栏音量条上方控件；macOS 为控制中心「正在播放」、锁屏与外设屏）。',
     menubarIconOnly: '菜单栏仅显示图标',
     menubarIconOnlyDesc: '开启后菜单栏只显示 LanMusic 图标；关闭则在菜单栏显示当前歌词与播放进度。',
     menubarLyricWidth: '菜单栏歌词宽度',
@@ -289,6 +289,14 @@ export default {
     bgImageClear: '清除背景',
     bgBlur: '背景模糊',
     bgImageSaved: '背景已更新',
+    // 动效（减弱动画）
+    motion: '动效',
+    reduceMotion: '减弱动画',
+    reduceMotionHint: '关闭界面过渡与播放页转场动画，背景光斑静止；动画卡顿或想省电时开启',
+    ambientBlob: '背景光斑呼吸',
+    ambientBlobHint: '播放页顶部缓慢漂移的环境色光斑（较耗显卡，可单独关掉）',
+    lyricSmoothScroll: '歌词平滑滚动',
+    lyricSmoothScrollHint: '切句时平滑滚到当前句；关闭后直接跳到当前句',
     // 播放页专注模式
     focusMode: '播放页专注模式',
     focusModeHint: '播放中鼠标停顿一段时间后自动隐藏顶栏与播放条，移动鼠标即恢复',

@@ -34,6 +34,14 @@ import { useStagger } from '@/composables/useStagger'
 import { getAppFont, setAppFont } from '@/composables/useAppFont'
 import { dialogBlur, dialogDraggable, type DialogBlur } from '@/composables/useDialogPrefs'
 import { isFocusModeEnabled, setFocusModeEnabled } from '@/composables/useFocusMode'
+import {
+  ambientBlobOn,
+  lyricSmoothOn,
+  reduceMotion,
+  setAmbientBlob,
+  setLyricSmoothScroll,
+  setReduceMotion,
+} from '@/composables/useMotionPrefs'
 import { useBackground } from '@/composables/useBackground'
 import { getPreventSleep, setPreventSleepSetting } from '@/composables/usePowerGuard'
 import { useUpdater } from '@/composables/useUpdater'
@@ -370,8 +378,8 @@ async function onNormalizeArtists() {
     } else {
       toast(t('settings.artistNormalizeNone'))
     }
-    // 规整会产生新的合并记录，已合并名单与艺人下拉同步刷新
-    await Promise.all([loadArtistAliases(), loadArtistOptions()])
+    // 规整会产生新的合并记录，已合并名单与艺人下拉同步刷新（下拉没打开过就不用拉）
+    await Promise.all([loadArtistAliases(), refreshArtistOptionsIfLoaded()])
   } catch (e) {
     toast(errorText(e), 'error')
   } finally {
@@ -394,25 +402,38 @@ void loadArtistAliases()
 
 /** 取消合并后：合并记录、艺人下拉、曲库统计都变了，统一刷新 */
 async function onUnmerged() {
-  await Promise.all([loadArtistAliases(), loadArtistOptions(), library.loadStats()])
+  await Promise.all([loadArtistAliases(), refreshArtistOptionsIfLoaded(), library.loadStats()])
 }
 
-/** 艺人下拉选项（按名称排序，最多前 1000 位——与艺人页同一上限口径） */
+/** 艺人下拉选项（按名称排序，最多前 1000 位——与艺人页同一上限口径）。
+ *  按需加载：点开下拉时才查（见 ensureArtistOptions），不进设置页就拉 1000 条撑爆选项 DOM */
 const artistOptions = ref<SelectOption[]>([])
 const artistOptionsLoading = ref(false)
+const artistOptionsLoaded = ref(false)
 
 async function loadArtistOptions() {
   artistOptionsLoading.value = true
   try {
     const page = await api.queryArtists(undefined, 0, 1000)
     artistOptions.value = page.items.map((a) => ({ value: a.id, label: a.name }))
+    artistOptionsLoaded.value = true
   } catch (e) {
     toast(errorText(e), 'error')
   } finally {
     artistOptionsLoading.value = false
   }
 }
-void loadArtistOptions()
+
+/** 下拉展开前触发（BaseSelect 的 before-open）：已加载或正在加载则不重复请求 */
+function ensureArtistOptions() {
+  if (artistOptionsLoaded.value || artistOptionsLoading.value) return
+  void loadArtistOptions()
+}
+
+/** 合并/取消合并/规整后刷新：只在用户已经打开过下拉（数据已加载）时才重拉，未用过的功能不碰 */
+function refreshArtistOptionsIfLoaded(): Promise<void> | undefined {
+  return artistOptionsLoaded.value ? loadArtistOptions() : undefined
+}
 
 const mergeKeep = ref<string | number>('')
 const mergeAbsorb = ref<string | number>('')
@@ -432,7 +453,7 @@ async function onMergeArtist() {
     )
     mergeAbsorb.value = ''
     // 合并后旧名成为别名、下拉里少一位艺人：两份列表都要刷新
-    await Promise.all([loadArtistAliases(), loadArtistOptions(), library.loadStats()])
+    await Promise.all([loadArtistAliases(), refreshArtistOptionsIfLoaded(), library.loadStats()])
   } catch (e) {
     toast(errorText(e), 'error')
   } finally {
@@ -1288,6 +1309,8 @@ const showWebdavLimits = computed(() => showWebdav.value || library.sources.some
                       v-model="mergeKeep"
                       data-testid="merge-keep"
                       :options="artistOptions"
+                      :loading="artistOptionsLoading"
+                      :before-open="ensureArtistOptions"
                       :placeholder="t('settings.artistMergeKeep')"
                       size="sm"
                       searchable
@@ -1296,6 +1319,8 @@ const showWebdavLimits = computed(() => showWebdav.value || library.sources.some
                       v-model="mergeAbsorb"
                       data-testid="merge-absorb"
                       :options="artistOptions"
+                      :loading="artistOptionsLoading"
+                      :before-open="ensureArtistOptions"
                       :placeholder="t('settings.artistMergeAbsorb')"
                       size="sm"
                       searchable
@@ -1417,6 +1442,48 @@ const showWebdavLimits = computed(() => showWebdav.value || library.sources.some
                       @update:model-value="onBgBlur"
                     />
                   </div>
+                </div>
+              </div>
+            </section>
+            <!-- 动效：减弱动画（总开关）+ 两项可单独关闭的动效（useMotionPrefs 模块级单例，即时生效） -->
+            <section>
+              <h3 class="mb-2.5 text-sm font-semibold text-zinc-800 dark:text-zinc-100">{{ t('settings.motion') }}</h3>
+              <div class="space-y-4 rounded-2xl hover-accent-border border border-zinc-200 bg-white p-4 text-sm dark:border-zinc-800 dark:bg-zinc-900">
+                <div class="flex items-center justify-between gap-3">
+                  <div class="min-w-0">
+                    <p class="text-zinc-700 dark:text-zinc-200">{{ t('settings.reduceMotion') }}</p>
+                    <p class="mt-0.5 text-xs text-zinc-400">{{ t('settings.reduceMotionHint') }}</p>
+                  </div>
+                  <BaseSwitch
+                    data-testid="reduce-motion-switch"
+                    :model-value="reduceMotion"
+                    size="sm"
+                    @update:model-value="setReduceMotion"
+                  />
+                </div>
+                <div class="flex items-center justify-between gap-3 border-t border-zinc-100 pt-4 dark:border-zinc-800">
+                  <div class="min-w-0">
+                    <p class="text-zinc-700 dark:text-zinc-200">{{ t('settings.ambientBlob') }}</p>
+                    <p class="mt-0.5 text-xs text-zinc-400">{{ t('settings.ambientBlobHint') }}</p>
+                  </div>
+                  <BaseSwitch
+                    :model-value="ambientBlobOn"
+                    :disabled="reduceMotion"
+                    size="sm"
+                    @update:model-value="setAmbientBlob"
+                  />
+                </div>
+                <div class="flex items-center justify-between gap-3 border-t border-zinc-100 pt-4 dark:border-zinc-800">
+                  <div class="min-w-0">
+                    <p class="text-zinc-700 dark:text-zinc-200">{{ t('settings.lyricSmoothScroll') }}</p>
+                    <p class="mt-0.5 text-xs text-zinc-400">{{ t('settings.lyricSmoothScrollHint') }}</p>
+                  </div>
+                  <BaseSwitch
+                    :model-value="lyricSmoothOn"
+                    :disabled="reduceMotion"
+                    size="sm"
+                    @update:model-value="setLyricSmoothScroll"
+                  />
                 </div>
               </div>
             </section>

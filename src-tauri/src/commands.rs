@@ -1119,13 +1119,13 @@ pub fn set_thumbbar_album(album_id: Option<i64>) -> Result<(), String> {
 
 // ---------- 系统字体 ----------
 
-/// 枚举系统已安装字体（DirectWrite 字体集合的字族名），供全局字体设置选择；
-/// 非 Windows 平台返回空列表（前端隐藏字体下拉的字体项）。
+/// 枚举系统已安装字体（Windows 走 DirectWrite 字族名；macOS 走 CoreText 字族名），
+/// 供全局字体设置选择；其余平台返回空列表（前端下拉只剩「默认」）。
 #[tauri::command]
 pub fn list_system_fonts() -> Result<Vec<String>, String> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     return Ok(crate::fonts::system_fonts());
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     return Ok(Vec::new());
 }
 

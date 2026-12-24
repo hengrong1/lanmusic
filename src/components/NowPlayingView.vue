@@ -6,6 +6,7 @@ import { TuningIcon as Tuning } from '@solar-icons/vue/linear/tuning'
 import { usePlayerStore } from '@/stores/player'
 import { useAmbient } from '@/composables/useAmbient'
 import { useNowPlayingStyle } from '@/composables/useNowPlayingStyle'
+import { reduceMotion } from '@/composables/useMotionPrefs'
 import { openSettingsDialog } from '@/composables/useSettingsDialog'
 import { IS_MAC } from '@/utils/platform'
 import { useI18n } from 'vue-i18n'
@@ -28,7 +29,7 @@ watch(
     if (!headerEl.value) return
     gsap.to(headerEl.value, {
       yPercent: hidden ? -100 : 0,
-      duration: 0.45,
+      duration: reduceMotion.value ? 0 : 0.45,
       ease: 'power3.out',
       overwrite: 'auto',
     })
@@ -57,7 +58,8 @@ const stage = computed(() => (npStyle.value === 'stacked' ? NpStackedLayout : Np
     <header
       ref="headerEl"
       data-tauri-drag-region
-      class="np-fade flex h-14 shrink-0 items-center justify-between pl-4 pr-0"
+      class="np-fade flex h-14 shrink-0 items-center justify-between pl-4"
+      :class="IS_MAC ? 'pr-3' : 'pr-0'"
     >
       <!-- 左：macOS 自绘红绿灯 + 收起播放页；右：均衡器快捷钮 + Windows/Linux 窗口控制（其余空白仍为拖拽区） -->
       <div class="flex h-full items-center gap-1">

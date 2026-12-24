@@ -14,6 +14,23 @@ html.dark {
   color-scheme: dark;
   --app-surface: #18181b;
 }
+/* ---- 减弱动画（设置 → 外观 → 动效，useMotionPrefs）----
+   把全部 CSS 过渡 / 动画压到瞬时：Vue <Transition> 仍能拿到 transitionend，
+   只是时长趋近 0；JS 驱动的 GSAP 过渡不在 CSS 管辖范围，由各组件按 reduceMotion 跳过。
+   本机多为 Intel 核显驱动 Retina 屏，大图层动画（播放页光斑、卡片过渡、歌词平滑滚动）
+   是主要掉帧来源，打开后整页不再有常驻合成开销。 */
+html.reduce-motion *,
+html.reduce-motion *::before,
+html.reduce-motion *::after {
+  animation-duration: 0.01ms !important;
+  animation-delay: 0ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  transition-delay: 0ms !important;
+}
+html.reduce-motion {
+  scroll-behavior: auto !important;
+}
 html.has-bg {
   /* 白字方案：卡片背景完全透明，可读底只靠 backdrop（blur 8px + 压暗）。
      亮暗同配方（用户定稿：开背景图后亮暗观感一致，暗色不再有专属分支） */

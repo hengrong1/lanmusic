@@ -3,7 +3,7 @@ mod covers;
 mod db;
 mod diagnostics;
 mod error;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod fonts;
 mod global_shortcuts;
 mod keyring;
@@ -224,10 +224,11 @@ pub fn run() {
                 }
             }
 
-            // 系统级「正在播放」（SMTC / Now Playing / MPRIS，默认开启）。
+            // 系统级「正在播放」（SMTC / macOS Now Playing / MPRIS，默认开启）。
             // 必须在主窗口创建之后：Windows 侧要拿 hwnd 绑 SMTC（缺失会 panic）。
             // 用户主动关闭过的（lm.nowPlaying='0'），前端启动对账时会调 now_playing_enable(false) 关掉。
-            // macOS 例外：不启用（系统 Now Playing 会在 Touch Bar 显示媒体进度条盖住歌词栏，见 now_playing.rs::init）
+            // macOS：设置里可单独开关；与菜单栏歌词 / Touch Bar 歌词互不干扰（后者走 AppKit 自绘 /
+            // 系统模态 Touch Bar，见 macos_menubar.rs）。
             now_playing::init(app.handle());
 
             // 关闭窗口行为：

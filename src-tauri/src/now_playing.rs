@@ -39,7 +39,6 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use serde_json::json;
-#[cfg(not(target_os = "macos"))]
 use souvlaki::PlatformConfig;
 use souvlaki::{
     MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition, SeekDirection,
@@ -99,15 +98,6 @@ fn lock() -> Result<MutexGuard<'static, NpState>, String> {
 /// 应用启动时调用（setup 内、主窗口已创建）：默认启用系统媒体控件。
 /// 用户主动关闭过的（`lm.nowPlaying='0'`），前端启动对账时会调 `now_playing_enable(false)` 关掉。
 pub fn init(app: &AppHandle) {
-    // macOS：不启用系统 Now Playing——播放时它会在 Touch Bar 显示媒体进度条并盖住本应用的
-    // 歌词栏（系统媒体条优先），且设置项已收敛为仅 Windows 显示；macOS 的系统集成改由
-    // 「菜单栏歌词 / Touch Bar 歌词」承担（见 macos_menubar.rs）
-    #[cfg(target_os = "macos")]
-    {
-        let _ = app;
-        log::info!("macOS 不启用系统 Now Playing（Touch Bar 由歌词栏接管）");
-    }
-    #[cfg(not(target_os = "macos"))]
     if let Err(e) = enable(app, true) {
         log::warn!("系统媒体控件初始化失败（本次会话不再重试）: {e}");
     }
@@ -116,82 +106,99 @@ pub fn init(app: &AppHandle) {
 /// 启用 / 禁用系统媒体控件（设置开关调用）。禁用即与系统解除关联；
 /// 重新启用会用记住的元数据与进度恢复显示。
 pub fn enable(app: &AppHandle, enabled: bool) -> Result<(), String> {
-    // macOS：系统 Now Playing 整体停用（见 init 注释）
-    #[cfg(target_os = "macos")]
-    {
-        let _ = (app, enabled);
-        return Ok(());
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        if !enabled {
-            let mut guard = lock()?;
-            guard.controls = None; // drop 即 detach
-            guard.playing = false;
-            #[cfg(windows)]
-            {
-                guard.hwnd_usize = None;
-            }
-            return Ok(());
-        }
-
-        // Windows 必须有主窗口 hwnd（缺失会在 souvlaki 内部 panic，见模块注释）
-        #[cfg(windows)]
-        let (hwnd, hwnd_usize) = match app.get_webview_window("main") {
-            Some(w) => match w.hwnd() {
-                Ok(h) => {
-                    let p = h.0 as usize;
-                    (Some(h.0), Some(p))
-                }
-                Err(e) => return Err(format!("获取主窗口 HWND 失败: {e}")),
-            },
-            None => return Err("主窗口尚未创建".into()),
-        };
-        #[cfg(not(windows))]
-        let hwnd = None;
-
-        let mut controls = MediaControls::new(PlatformConfig {
-            display_name: "LanMusic",
-            dbus_name: "com.lanmusic.desktop",
-            hwnd,
-        })
-        .map_err(|e| format!("创建系统媒体控件失败: {e}"))?;
-
-        let handle = app.clone();
-        controls
-            .attach(move |event| handle_event(&handle, event))
-            .map_err(|e| format!("挂接系统媒体控件事件失败: {e}"))?;
-
+    if !enabled {
         let mut guard = lock()?;
-        guard.controls = Some(controls);
+        // macOS：souvlaki 的 drop 只摘掉 MPRemoteCommandCenter 回调，不会清控制中心里已登记的
+        // 「正在播放」信息——关闭开关前先显式清空，否则系统卡片一直挂着上一首。
+        #[cfg(target_os = "macos")]
+        if guard.controls.is_some() {
+            clear_system_now_playing();
+        }
+        guard.controls = None; // drop 即 detach
+        guard.playing = false;
         #[cfg(windows)]
         {
-            guard.hwnd_usize = hwnd_usize;
+            guard.hwnd_usize = None;
         }
-        // 恢复最近一次元数据与播放状态：重新开启时系统浮层不留空白
-        let (last, playing, position_ms) = {
-            let last = guard.last_meta.clone();
-            let playing = guard.playing;
-            let position_ms = guard.position_ms;
-            (last, playing, position_ms)
-        };
-        if let Some(m) = &last {
-            // 新建的 MediaControls 内部时间轴缓存为默认值，走切歌同款归零路径最稳；
-            // 紧随其后的 apply_playback 会把真实进度与播放状态写回
-            let r = apply_metadata(&mut guard, m, true);
-            if let Err(e) = &r {
-                log::warn!("系统媒体控件恢复元数据失败: {e}");
+        return Ok(());
+    }
+
+    // Windows 必须有主窗口 hwnd（缺失会在 souvlaki 内部 panic，见模块注释）
+    #[cfg(windows)]
+    let (hwnd, hwnd_usize) = match app.get_webview_window("main") {
+        Some(w) => match w.hwnd() {
+            Ok(h) => {
+                let p = h.0 as usize;
+                (Some(h.0), Some(p))
             }
-        }
-        let r = apply_playback(&mut guard, playing, position_ms);
+            Err(e) => return Err(format!("获取主窗口 HWND 失败: {e}")),
+        },
+        None => return Err("主窗口尚未创建".into()),
+    };
+    #[cfg(not(windows))]
+    let hwnd = None;
+
+    let mut controls = MediaControls::new(PlatformConfig {
+        display_name: "LanMusic",
+        dbus_name: "com.lanmusic.desktop",
+        hwnd,
+    })
+    .map_err(|e| format!("创建系统媒体控件失败: {e}"))?;
+
+    let handle = app.clone();
+    controls
+        .attach(move |event| handle_event(&handle, event))
+        .map_err(|e| format!("挂接系统媒体控件事件失败: {e}"))?;
+
+    let mut guard = lock()?;
+    guard.controls = Some(controls);
+    #[cfg(windows)]
+    {
+        guard.hwnd_usize = hwnd_usize;
+    }
+    // 恢复最近一次元数据与播放状态：重新开启时系统浮层不留空白
+    let (last, playing, position_ms) = {
+        let last = guard.last_meta.clone();
+        let playing = guard.playing;
+        let position_ms = guard.position_ms;
+        (last, playing, position_ms)
+    };
+    if let Some(m) = &last {
+        // 新建的 MediaControls 内部时间轴缓存为默认值，走切歌同款归零路径最稳；
+        // 紧随其后的 apply_playback 会把真实进度与播放状态写回
+        let r = apply_metadata(&mut guard, m, true);
         if let Err(e) = &r {
-            log::warn!("系统媒体控件恢复播放状态失败: {e}");
+            log::warn!("系统媒体控件恢复元数据失败: {e}");
         }
-        Ok(())
+    }
+    let r = apply_playback(&mut guard, playing, position_ms);
+    if let Err(e) = &r {
+        log::warn!("系统媒体控件恢复播放状态失败: {e}");
+    }
+    Ok(())
+}
+
+/// macOS：清空本进程写入 MPNowPlayingInfoCenter 的「正在播放」信息并把状态置为 Stopped。
+/// 关闭系统级播放开关时调用（souvlaki 的 drop 只管命令回调，不清信息）。
+#[cfg(target_os = "macos")]
+fn clear_system_now_playing() {
+    use objc2::msg_send;
+    use objc2::runtime::AnyObject;
+
+    #[link(name = "MediaPlayer", kind = "framework")]
+    unsafe extern "C" {}
+
+    unsafe {
+        let center: *mut AnyObject = msg_send![objc2::class!(MPNowPlayingInfoCenter), defaultCenter];
+        if center.is_null() {
+            return;
+        }
+        // MPNowPlayingPlaybackStateStopped = 3
+        let _: () = msg_send![center, setPlaybackState: 3usize];
+        let _: () = msg_send![center, setNowPlayingInfo: std::ptr::null::<AnyObject>()];
     }
 }
 
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn handle_event(app: &AppHandle, event: MediaControlEvent) {
     // 播放控制类：与全局媒体键同通道，前端 useMediaControls.ts 统一消费
     let action = match &event {
@@ -224,7 +231,6 @@ fn handle_event(app: &AppHandle, event: MediaControlEvent) {
 }
 
 /// 相对 seek（系统侧「快进 / 快退」按钮，默认 ±10s）：换算成绝对位置广播
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn seek_relative(dir: SeekDirection, delta_ms: u64, app: &AppHandle) {
     let (position_ms, duration_ms) = match lock() {
         Ok(g) => (g.position_ms, g.duration_ms),
@@ -242,7 +248,6 @@ fn seek_relative(dir: SeekDirection, delta_ms: u64, app: &AppHandle) {
     emit_seek(app, target);
 }
 
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn emit_seek(app: &AppHandle, position_ms: u64) {
     let _ = app.emit(
         "media-control",

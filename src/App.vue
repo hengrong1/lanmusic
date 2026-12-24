@@ -34,6 +34,7 @@ import { useSkin, useSkinOpen } from '@/composables/useSkin'
 import { ensureGraph, eqEnabled, normEnabled } from '@/composables/useAudioGraph'
 import { useMediaControls } from '@/composables/useMediaControls'
 import { useNowPlaying } from '@/composables/useNowPlaying'
+import { reduceMotion } from '@/composables/useMotionPrefs'
 import { useDesktopLyrics } from '@/composables/useDesktopLyrics'
 import { isFocusModeEnabled } from '@/composables/useFocusMode'
 import { hideTooltip } from '@/directives/tooltip'
@@ -158,10 +159,21 @@ function clearFocus() {
   clearTimeout(focusTimer)
 }
 
+/** 上一次真实指针坐标：用于过滤浏览器在光标样式变化（进入专注时切 cursor:none）补发的同坐标合成 mousemove */
+const lastPointer = { x: Number.NaN, y: Number.NaN }
+
 window.addEventListener(
   'mousemove',
   (e) => {
     if (!focusActive.value) return
+    // 进入专注会把光标切成 cursor:none，WebKit/Chromium 会补发一条同坐标的合成 mousemove
+    // （movementX/Y 均为 0）。它不是用户移动——若当真实移动处理，会立刻把刚进入的专注取消，
+    // 表现为「进不去沉浸状态」（鼠标停在歌词校准按钮等 cursor:pointer 元素上时尤其明显）。
+    const moved =
+      e.clientX !== lastPointer.x || e.clientY !== lastPointer.y || (e.movementX ?? 0) !== 0 || (e.movementY ?? 0) !== 0
+    if (!moved) return
+    lastPointer.x = e.clientX
+    lastPointer.y = e.clientY
     // 鼠标已移出窗口范围：启动专注计时（窗口中不再有 mousemove，需在此兜底）
     if (e.clientX < 0 || e.clientX >= window.innerWidth || e.clientY < 0 || e.clientY >= window.innerHeight) {
       armFocusTimer()
@@ -269,14 +281,18 @@ watch(viewKey, () => {
 // 另见下方 view-guard 的 forcePlainRender：万一仍检测到视图未渲染，直接绕过 Transition 渲染。
 
 // ---- GSAP 过渡：播放页环境背景（进入淡入；退出与内容层同步下滑，全程保持不透明，避免中途透出底层视图）----
+/** 减弱动画（设置 → 外观 → 动效）：跳过过渡直接落位，done() 立即结束 Vue Transition */
 function npBgEnter(el: Element, done: () => void) {
+  if (reduceMotion.value) return done()
   gsap.fromTo(el, { opacity: 0 }, { opacity: 1, duration: 0.5, ease: 'power2.out', onComplete: done })
 }
 function npBgLeave(el: Element, done: () => void) {
+  if (reduceMotion.value) return done()
   gsap.to(el, { yPercent: 100, duration: 0.42, ease: 'power3.in', onComplete: done })
 }
 // ---- GSAP 过渡：播放页上滑进入 / 下滑退出 ----
 function nowPlayingEnter(el: Element, done: () => void) {
+  if (reduceMotion.value) return done()
   gsap.fromTo(el, { yPercent: 100 }, { yPercent: 0, duration: 0.55, ease: 'power3.out', onComplete: done })
   const root = el as HTMLElement
   gsap.from(root.querySelectorAll('.np-cover'), {
@@ -299,6 +315,7 @@ function nowPlayingEnter(el: Element, done: () => void) {
   })
 }
 function nowPlayingLeave(el: Element, done: () => void) {
+  if (reduceMotion.value) return done()
   gsap.to(el, { yPercent: 100, duration: 0.42, ease: 'power3.in', onComplete: done })
 }
 
@@ -318,6 +335,7 @@ watch(playerBarVisible, (v) => {
 // 只剩根容器 p-3 的 12px 底边距（与 PLAYER_BAR_H / REGION_GAP 对应）。
 const BAR_DISMISS = PLAYER_BAR_H + REGION_GAP
 function playerBarEnter(el: Element, done: () => void) {
+  if (reduceMotion.value) return done()
   gsap.fromTo(
     el,
     { yPercent: 100, marginBottom: -BAR_DISMISS },
@@ -325,6 +343,7 @@ function playerBarEnter(el: Element, done: () => void) {
   )
 }
 function playerBarLeave(el: Element, done: () => void) {
+  if (reduceMotion.value) return done()
   gsap.to(el, { yPercent: 100, marginBottom: -BAR_DISMISS, duration: 0.35, ease: 'power3.in', onComplete: done })
 }
 
@@ -333,7 +352,19 @@ onMounted(() => {
   void player.restore()
   // 启动时静默检查应用更新（有新版本弹出更新弹窗，失败不打扰）
   void useUpdater().checkForUpdate(true)
+  prefetchSettingsView()
 })
+
+// ---- 空闲时预取设置页 chunk ----
+// SettingsView 是懒加载的大组件（模板 1800 行 + 面板 + 多个图标模块）：首次点「设置」要现拉
+// chunk、解析并挂载，dev 下还要现编译整棵组件依赖，在 WKWebView 上会空等一两秒才出现。
+// 启动空闲时先把模块取回来（模块缓存命中后，那次 defineAsyncComponent 的 import 立即兑现）。
+// 只预取设置页：它是唯一大而常进的懒加载视图，其它视图保持按需加载。
+function prefetchSettingsView() {
+  const load = () => void import('@/views/SettingsView.vue')
+  if (typeof window.requestIdleCallback === 'function') window.requestIdleCallback(load, { timeout: 2500 })
+  else window.setTimeout(load, 1500)
+}
 
 // 全局快捷键
 /**

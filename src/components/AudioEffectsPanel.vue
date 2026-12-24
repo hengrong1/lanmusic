@@ -180,8 +180,8 @@ function onMacTouchBar(v: boolean) {
       </div>
     </section>
 
-    <!-- 系统集成：Windows = 系统级「正在播放」+ 全局媒体键热键（两者互斥，都响应硬件媒体键）；
-         macOS = 菜单栏歌词 / Touch Bar 歌词（「系统正在播放」设置项只在 Windows 显示）。
+    <!-- 系统集成：系统级「正在播放」全平台（Windows SMTC / macOS Now Playing；与全局媒体键热键互斥）；
+         Windows 额外提供全局媒体键开关；macOS 另有菜单栏歌词 / Touch Bar 歌词设置。
          均为「开关 + 一句说明」的单行设置，合并一张列表组卡，减少零碎空卡 -->
     <section v-if="IS_WIN || IS_MAC">
       <div
@@ -204,11 +204,19 @@ function onMacTouchBar(v: boolean) {
         </div>
       </div>
 
-      <!-- macOS：菜单栏 / Touch Bar -->
+      <!-- macOS：系统「正在播放」+ 菜单栏 / Touch Bar 歌词 -->
       <div
         v-else
         class="rounded-2xl shadow-sm hover-accent-border border border-zinc-200 bg-white p-1.5 text-sm dark:border-zinc-800 dark:bg-zinc-900"
       >
+        <!-- 系统级「正在播放」：与控制中心 / 锁屏 / 外设屏联动；与菜单栏歌词互不冲突 -->
+        <div class="flex items-center justify-between gap-3 rounded-lg px-3 py-2.5 transition-colors hover:bg-zinc-50 dark:hover:bg-zinc-800/60">
+          <div class="min-w-0">
+            <p class="text-zinc-700 dark:text-zinc-200">{{ t('effects.nowPlaying') }}</p>
+            <p class="mt-0.5 text-xs text-zinc-400">{{ t('effects.nowPlayingDesc') }}</p>
+          </div>
+          <BaseSwitch data-testid="mac-now-playing-switch" :model-value="npOn" size="sm" @update:model-value="onNpToggle" />
+        </div>
         <!-- 菜单栏仅显示图标 -->
         <div class="flex items-center justify-between gap-3 rounded-lg px-3 py-2.5 transition-colors hover:bg-zinc-50 dark:hover:bg-zinc-800/60">
           <div class="min-w-0">

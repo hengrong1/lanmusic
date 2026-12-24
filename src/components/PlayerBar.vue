@@ -26,6 +26,7 @@ import { useNav } from '@/composables/useNav'
 import { useAmbient } from '@/composables/useAmbient'
 import { themeAmbientPalette } from '@/composables/useThemeColor'
 import { useSkin, useSkinOpen, useSpectrumMode } from '@/composables/useSkin'
+import { reduceMotion } from '@/composables/useMotionPrefs'
 import { useNowPlayingStyle, useNpAccentMode } from '@/composables/useNowPlayingStyle'
 import { CloseIcon as X } from '@solar-icons/vue/linear/close'
 import { ensureAnalyser, readSpectrum } from '@/composables/useSpectrum'
@@ -46,10 +47,11 @@ watch(
     if (prev === undefined) return // 初始渲染不做动画
     if (!footerEl.value) return
     // 显示要快（0.4s 减速曲线，一出专注就能用）；隐藏稍缓（0.6s 渐隐，保持沉浸感）
+    // 减弱动画（设置 → 外观 → 动效）：不做位移动画，瞬时切换
     gsap.to(footerEl.value, {
       yPercent: hidden ? 200 : 0,
       marginBottom: hidden ? -92 : 0,
-      duration: hidden ? 0.6 : 0.4,
+      duration: reduceMotion.value ? 0 : hidden ? 0.6 : 0.4,
       ease: hidden ? 'power2.in' : 'power3.out',
       overwrite: 'auto',
     })

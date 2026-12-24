@@ -28,13 +28,15 @@ export const nowPlayingEnabled = ref(localStorage.getItem(LS) !== '0')
 export function useNowPlaying() {
   if (started) return { enabled: nowPlayingEnabled, setEnabled: setNowPlayingEnabled }
   started = true
-  // macOS：不使用系统 Now Playing——播放时它会在 Touch Bar 显示媒体进度条并盖住歌词栏
-  // （系统媒体条优先），设置项也只在 Windows 显示；macOS 的系统集成改由菜单栏歌词 /
-  // Touch Bar 歌词承担（见 macos_menubar.rs / useMacMenuBar.ts）。
-  // 另外 WKWebView 自身会在 <audio> 播放时向系统登记 Media Session（同样占用 Touch Bar），
-  // 这里主动清空页面 Media Session 的元数据与播放状态来抑制它（API 不存在时为空操作）。
+
+  const player = usePlayerStore()
+
+  // macOS：抑制 WKWebView 自带的 Media Session。`<audio>` 播放时 WebKit 会自动向系统登记
+  // Media Session（同样占用「正在播放」/ Touch Bar），与下面推给系统的元数据抢同一个位置，
+  // 表现为封面/歌名被换成网页标题或空白。持续清空页面 Media Session 的元数据与播放状态即可，
+  // 它只作用于 WebKit 自己的会话，不会改动本进程写入 MPNowPlayingInfoCenter 的数据
+  // （macOS 实机 WKWebView 验证：本进程 set 的 nowPlayingInfo 在清空前后保持不变）。
   if (IS_MAC) {
-    const player = usePlayerStore()
     const clearMediaSession = () => {
       const ms = (navigator as Navigator & { mediaSession?: MediaSession }).mediaSession
       if (!ms) return
@@ -50,19 +52,20 @@ export function useNowPlaying() {
     window.setInterval(() => {
       if (player.playing) clearMediaSession()
     }, 1000)
-    return { enabled: nowPlayingEnabled, setEnabled: setNowPlayingEnabled }
   }
-
-  const player = usePlayerStore()
 
   function pushMeta() {
     const t = player.current
+    // 多艺人曲目：优先用拆分后的艺人列表（与播放页展示同源），回退合并串
+    const artistText = t
+      ? (t.artists?.length ? t.artists.map((a) => a.name).join(' / ') : t.artist) ?? null
+      : null
     void api
       .nowPlayingSet(
         t
           ? {
               title: t.title,
-              artist: t.artist ?? null,
+              artist: artistText,
               album: t.album ?? null,
               durationMs: t.duration ? Math.round(t.duration * 1000) : null,
               albumId: t.albumId ?? null,
@@ -136,7 +139,6 @@ export async function setNowPlayingEnabled(v: boolean) {
   } catch {
     /* ignore */
   }
-  if (IS_MAC) return
   try {
     await api.nowPlayingEnable(v)
   } catch {

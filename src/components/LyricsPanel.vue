@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { PlayIcon as Play } from '@solar-icons/vue/bold/play'
 import { usePlayerStore } from '@/stores/player'
+import { lyricSmoothOn, reduceMotion } from '@/composables/useMotionPrefs'
 import { useI18n } from 'vue-i18n'
 import KaraokeWords from '@/components/KaraokeWords.vue'
 
@@ -88,7 +89,9 @@ function scrollToActive() {
   const el = container.value.querySelector(`[data-idx="${idx}"]`) as HTMLElement | null
   if (!el) return
   const target = el.offsetTop - container.value.clientHeight / 2 + el.clientHeight / 2
-  container.value.scrollTo({ top: Math.max(0, target), behavior: 'smooth' })
+  // 减弱动画 / 关闭歌词平滑滚动（设置 → 外观 → 动效）：直接跳到位
+  const smooth = lyricSmoothOn.value && !reduceMotion.value
+  container.value.scrollTo({ top: Math.max(0, target), behavior: smooth ? 'smooth' : 'auto' })
 }
 
 watch(() => player.activeLyricIndex, () => void nextTick(scrollToActive))

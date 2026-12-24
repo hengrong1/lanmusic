@@ -45,7 +45,7 @@ export default {
     mediaKeys: 'Global Media Keys', mediaKeysEnable: 'Enable',
     mediaKeysDesc: 'Registers the media keys on your keyboard or headset as system-wide hotkeys. Mutually exclusive with "System Now Playing" (turning one on turns the other off): these are persistent hotkeys that capture media keys even when nothing is playing.',
     nowPlaying: 'System Now Playing', nowPlayingEnable: 'Enable',
-    nowPlayingDesc: 'Shows the current track, cover and progress in the system media overlay, lock screen and external device displays, and responds to system playback controls and timeline scrubbing (Windows SMTC).',
+    nowPlayingDesc: 'Shows the current track, artwork and progress in the system media overlay, lock screen and external device displays, and responds to system playback controls and timeline scrubbing (Windows: above the volume flyout; macOS: Control Center Now Playing, Lock Screen and external displays).',
     menubarIconOnly: 'Menu bar icon only',
     menubarIconOnlyDesc: 'When on, the menu bar only shows the LanMusic icon; turn off to show the current lyric and playback progress in the menu bar.',
     menubarLyricWidth: 'Menu bar lyric width',
@@ -297,6 +297,14 @@ export default {
     bgImageClear: 'Clear background',
     bgBlur: 'Background blur',
     bgImageSaved: 'Background updated',
+    // Motion (reduce animation)
+    motion: 'Motion',
+    reduceMotion: 'Reduce motion',
+    reduceMotionHint: 'Turns off UI transitions, Now Playing enter/exit animations and the drifting ambient glow; turn on when animations stutter or to save battery',
+    ambientBlob: 'Ambient glow drift',
+    ambientBlobHint: 'Slowly drifting accent glow at the top of the Now Playing background (GPU-heavy, can be turned off separately)',
+    lyricSmoothScroll: 'Smooth lyric scrolling',
+    lyricSmoothScrollHint: 'Scroll smoothly to the current line; turn off to jump straight to it',
     // Now Playing focus mode
     focusMode: 'Now Playing focus mode',
     focusModeHint: 'While playing, hide the top bar and player bar automatically after the mouse is idle; move the mouse to bring them back',
