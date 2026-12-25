@@ -552,6 +552,28 @@ fn proxy_send(
         None => format!("bytes {}-{}/*", start, end),
     };
 
+    // 首块诊断日志：在线音源「解析成功但播不出」的关键一线——记录实际喂给
+    // 媒体引擎的内容类型 / 编码 / 魔数（macOS WKWebView 解不了 Ogg/Opus 等容器，
+    // 需转码兜底，见 transcode.rs；只记首块，每次播放一条不刷屏）
+    let is_first_chunk = extract_range_start(client_range).map(|s| s == 0).unwrap_or(true);
+    if is_first_chunk {
+        let ct = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("-");
+        let ce = resp
+            .headers()
+            .get("content-encoding")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("-");
+        let head_hex: String = buf.iter().take(16).map(|b| format!("{b:02x}")).collect();
+        log::info!(
+            "music:// 首块诊断 {host}: ct={ct} ce={ce} total={:?} head={head_hex}",
+            content_range.as_deref().unwrap_or("-")
+        );
+    }
+
     let mut builder = Response::builder()
         .status(if partial {
             StatusCode::PARTIAL_CONTENT
