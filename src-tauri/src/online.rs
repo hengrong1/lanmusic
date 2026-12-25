@@ -193,9 +193,7 @@ pub struct ScriptMeta {
 pub fn parse_script_meta(script: &str) -> ScriptMeta {
     let trimmed = script.trim_start();
     // `/**` 或 `/*!` 开头都算头部注释块
-    let header_start = if trimmed.starts_with("/**") {
-        3
-    } else if trimmed.starts_with("/*!") {
+    let header_start = if trimmed.starts_with("/**") || trimmed.starts_with("/*!") {
         3
     } else {
         0
@@ -1014,9 +1012,18 @@ pub fn download_file(
     Ok(dest.display().to_string())
 }
 
-/// 按平台取歌词（kw/wy 行级 LRC；kg 走 KRC 逐字歌词解密后转为多时间标签 LRC）。
-/// 返回标准 LRC 文本（行内时间戳），无歌词返回 None。
-pub fn fetch_lyric(platform: &str, songmid: &str) -> Result<Option<String>, String> {
+/// 在线歌词结果：主歌词 + 可选的翻译 / 罗马音副歌词（均为标准 LRC 文本）。
+/// 翻译 / 罗马音行的时间戳与主歌词同句对齐（或近似对齐），由前端按起点时间合并。
+#[derive(serde::Serialize)]
+pub struct LyricResult {
+    pub lyric: Option<String>,
+    pub trans: Option<String>,
+    pub roma: Option<String>,
+}
+
+/// 按平台取歌词：kw/wy 行级 LRC；kg 走 KRC 逐字歌词（解密后转多时间标签 LRC，
+/// 并从 `[language:...]` 标签提取逐行翻译与逐字罗马音）。
+pub fn fetch_lyric(platform: &str, songmid: &str) -> Result<Option<LyricResult>, String> {
     if songmid.is_empty() {
         return Ok(None);
     }
@@ -1056,12 +1063,16 @@ pub fn fetch_lyric(platform: &str, songmid: &str) -> Result<Option<String>, Stri
                 let ss = t - (mm as f64) * 60.0;
                 out.push_str(&format!("[{mm:02}:{ss:05.2}]{line}\n"));
             }
-            Ok(if out.is_empty() { None } else { Some(out) })
+            Ok((!out.is_empty()).then_some(LyricResult {
+                lyric: Some(out),
+                trans: None,
+                roma: None,
+            }))
         }
         "wy" => {
-            // 网易云公开接口：lrc.lyric 即标准 LRC 文本
+            // 网易云公开接口：lrc 主歌词 + tlyric 翻译 + romalrc 罗马音（有则返回）
             let url = format!(
-                "https://music.163.com/api/song/lyric?id={songmid}&lv=-1&tv=-1"
+                "https://music.163.com/api/song/lyric?id={songmid}&lv=-1&tv=-1&rv=-1"
             );
             let v: serde_json::Value = client
                 .get(&url)
@@ -1071,12 +1082,20 @@ pub fn fetch_lyric(platform: &str, songmid: &str) -> Result<Option<String>, Stri
                 .and_then(|r| r.error_for_status())
                 .and_then(|r| r.json())
                 .map_err(|e| format!("请求网易云歌词失败: {e}"))?;
-            let lrc = v
-                .pointer("/lrc/lyric")
-                .and_then(|x| x.as_str())
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string());
-            Ok(lrc)
+            let pick = |ptr: &str| {
+                v.pointer(ptr)
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+            };
+            let lyric = pick("/lrc/lyric");
+            let trans = pick("/tlyric/lyric");
+            let roma = pick("/romalrc/lyric");
+            if lyric.is_none() && trans.is_none() && roma.is_none() {
+                return Ok(None);
+            }
+            Ok(Some(LyricResult { lyric, trans, roma }))
         }
         "kg" => {
             // 酷狗 KRC 逐字歌词：搜索（hash 匹配）→ 下载（krc1 魔数 + XOR + zlib）→
@@ -1140,102 +1159,239 @@ pub fn fetch_lyric(platform: &str, songmid: &str) -> Result<Option<String>, Stri
             else {
                 return Ok(None);
             };
-            Ok(krc_to_word_lrc(&krc_text))
+            Ok(krc_to_lyric(&krc_text))
         }
         _ => Ok(None),
     }
 }
 
-/// 把解密后的 KRC 文本转换为多时间标签逐字 LRC（`[行起]词[词起]词...[行尾]`）：
-/// - 元数据行（[ti:xxx] / [offset:0] 等）原样保留（前端 META_TAG 跳过、[offset:] 会被读取）；
-/// - 内容行 `[秒,时长秒]<偏移ms,持续ms,0>词...` → 词文本后跟其绝对起点标签，
-///   行尾追加空文本的结束标签（parseWordLrc 识别为行结束）。
-/// 转换失败（行格式不符）的行原样跳过；整体无内容行时返回 None。
-fn krc_to_word_lrc(krc: &str) -> Option<String> {
-    fn fmt_tag(ms: u64) -> String {
-        let mm = ms / 60_000;
-        let ss = (ms % 60_000) / 1000;
-        let mmm = ms % 1000;
-        format!("[{mm}:{ss:02}.{mmm:03}]")
+/// 单条 KRC 内容行的解析数据（含未被主输出发出的空行，供 language 标签按下标对齐）
+struct KrcLineData {
+    start: u64,
+    end: u64,
+    /// 词段：`(绝对起点 ms, 文本)`（`<偏移,持续,0>文本`）
+    words: Vec<(u64, String)>,
+    /// 无词标签时的整行文本（`[起,时长]整行`）
+    plain: String,
+}
+
+impl KrcLineData {
+    /// 该行是否会出现在主输出中（有词或有可显示文本）
+    fn emittable(&self) -> bool {
+        !self.plain.trim().is_empty()
+            || self.words.iter().any(|(_, t)| !t.trim().is_empty())
     }
-    // 内容行判定：`[` 开头且首个字段（到 `,` 或 `]`）能解析为秒数（f64）。
-    // 元数据行（[ti:xxx] 等）的首字段不是数字，自动归入原样保留。
+}
+
+/// 时间标签：`[mm:ss.mmm]`
+fn fmt_lrc_tag(ms: u64) -> String {
+    let mm = ms / 60_000;
+    let ss = (ms % 60_000) / 1000;
+    let mmm = ms % 1000;
+    format!("[{mm}:{ss:02}.{mmm:03}]")
+}
+
+/// 把解密后的 KRC 文本解析为歌词三件套：
+/// - 主歌词：多时间标签逐字 LRC（`[行起]词[词起]词...[行尾]`），前端 parseWordLrc 直接消费；
+/// - 翻译 / 罗马音：取自 `[language:<base64 JSON>]` 元数据标签（酷狗 KRC 约定，解析口径
+///   参考 LDDC 项目 GPL-3.0）：type 1 = 逐行翻译（下标对齐全部内容行）、type 0 = 逐字
+///   罗马音（词数组与原文词按下标对齐，跳过无内容行的 offset 口径同 LDDC）。
+///   各自输出为独立的标准 LRC 文本（与主歌词同句同起点），前端按行起点时间合并。
+///
+/// 整体无内容行时返回 None。
+fn krc_to_lyric(krc: &str) -> Option<LyricResult> {
+    // KRC 文件常带 UTF-8 BOM，先剥掉否则首个元数据行的 `[` 匹配不上
+    let krc = krc.trim_start_matches('\u{feff}');
+    // 内容行判定：`[` 开头且首个字段（到 `,` 或 `]`）能解析为毫秒数。
     let is_content_line = |line: &str| -> bool {
         let Some(inner) = line.strip_prefix('[') else {
             return false;
         };
-        let head = inner
+        inner
             .split([',', ']'])
             .next()
             .unwrap_or("")
-            .trim();
-        head.parse::<f64>().is_ok()
+            .trim()
+            .parse::<u64>()
+            .is_ok()
     };
 
-    let mut out = String::new();
-    let mut content_lines = 0usize;
+    // ---- 第一遍：收集全部内容行 + language 标签；其余元数据行原样保留 ----
+    let mut lines: Vec<KrcLineData> = Vec::new();
+    let mut language_tag: Option<String> = None;
+    let mut meta = String::new();
     for raw_line in krc.lines() {
         let line = raw_line.trim_end_matches(['\r', '\n']);
-        if line.is_empty() || !is_content_line(line) {
-            out.push_str(line);
-            out.push('\n');
+        if line.is_empty() {
             continue;
         }
-        // 内容行：`[起,时长]<偏移,持续,0>词...`
-        let Some((header, rest)) = line.strip_prefix('[').and_then(|l| l.split_once(']')) else {
+        let Some(inner) = line.strip_prefix('[') else {
+            meta.push_str(line);
+            meta.push('\n');
             continue;
         };
-        let Some(s_str) = header.split(',').next() else {
+        let Some((header, rest)) = inner.split_once(']') else {
+            meta.push_str(line);
+            meta.push('\n');
             continue;
         };
-        let Ok(line_start_ms) = s_str.trim().parse::<u64>() else {
+        // language 元数据标签：`[language:<base64>]`（体积大，不透传给前端）
+        if let Some(b64) = header.strip_prefix("language:") {
+            if language_tag.is_none() {
+                language_tag = Some(b64.trim().to_string());
+            }
+            continue;
+        }
+        if !is_content_line(line) {
+            meta.push_str(line);
+            meta.push('\n');
+            continue;
+        }
+        let Ok(line_start_ms) = header.split(',').next().unwrap_or("").trim().parse::<u64>() else {
             continue;
         };
-        // 行结束 = 行时长（末词可能提前结束，行时长更准确）
         let line_end_ms = header
             .split(',')
             .nth(1)
             .and_then(|d| d.trim().parse::<u64>().ok())
             .map(|d| line_start_ms + d)
             .unwrap_or(line_start_ms);
-
-        // 词段解析：`<偏移,持续,0>文本`，逐段手动切分（不引入 regex 依赖）
-        let mut tags = String::new();
-        let mut last_end = line_start_ms;
-        let mut count = 0usize;
-        let mut ok = true;
-        for chunk in rest.split('<').skip(1) {
-            let Some((params_str, text)) = chunk.split_once('>') else {
-                ok = false;
-                break;
-            };
-            let mut ps = params_str.split(',');
-            let (Some(off), Some(dur)) = (
-                ps.next().and_then(|x| x.trim().parse::<u64>().ok()),
-                ps.next().and_then(|x| x.trim().parse::<u64>().ok()),
-            ) else {
-                ok = false;
-                break;
-            };
-            // 词起点标签：首个词已由行起点标签引导，后续词各自带起点
-            if count > 0 {
-                tags.push_str(&fmt_tag(line_start_ms + off));
+        // 词段：`<偏移,持续,0>文本` 逐段手动切分（不引入 regex 依赖）
+        let mut words: Vec<(u64, String)> = Vec::new();
+        if rest.contains('<') {
+            for chunk in rest.split('<').skip(1) {
+                let Some((params_str, text)) = chunk.split_once('>') else {
+                    break;
+                };
+                let mut ps = params_str.split(',');
+                let (Some(off), Some(_dur)) = (
+                    ps.next().and_then(|x| x.trim().parse::<u64>().ok()),
+                    ps.next().and_then(|x| x.trim().parse::<u64>().ok()),
+                ) else {
+                    break;
+                };
+                words.push((line_start_ms + off, text.to_string()));
             }
-            tags.push_str(text);
-            last_end = line_start_ms + off + dur;
-            count += 1;
         }
-        if !ok || count == 0 {
+        lines.push(KrcLineData {
+            start: line_start_ms,
+            end: line_end_ms,
+            words,
+            plain: if rest.contains('<') {
+                String::new()
+            } else {
+                rest.to_string()
+            },
+        });
+    }
+
+    // ---- 第二遍：主歌词输出（元数据在前，内容行转多时间标签逐字；无词标签的行按行级文本输出）----
+    let mut out = meta;
+    for l in &lines {
+        if l.words.is_empty() {
+            if !l.plain.trim().is_empty() {
+                out.push_str(&fmt_lrc_tag(l.start));
+                out.push_str(&l.plain);
+                out.push('\n');
+            }
             continue;
         }
-        out.push_str(&fmt_tag(line_start_ms));
+        let mut tags = String::new();
+        let mut last_end = l.start;
+        for (i, (st, text)) in l.words.iter().enumerate() {
+            // 词起点标签：首个词已由行起点标签引导，后续词各自带起点
+            if i > 0 {
+                tags.push_str(&fmt_lrc_tag(*st));
+            }
+            tags.push_str(text);
+            last_end = last_end.max(*st);
+        }
+        if tags.is_empty() {
+            continue;
+        }
+        out.push_str(&fmt_lrc_tag(l.start));
         out.push_str(&tags);
         // 行尾空文本结束标签
-        out.push_str(&fmt_tag(line_end_ms.max(last_end)));
+        out.push_str(&fmt_lrc_tag(l.end.max(last_end)));
         out.push('\n');
-        content_lines += 1;
     }
-    (content_lines > 0).then_some(out)
+    if out.is_empty() {
+        return None;
+    }
+
+    // ---- 第三遍：language 标签 → 翻译 / 罗马音 ----
+    let mut trans = String::new();
+    let mut roma = String::new();
+    if let Some(tag) = language_tag {
+        if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(tag.trim()) {
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&raw) {
+                if let Some(arr) = v.get("content").and_then(|x| x.as_array()) {
+                    for lang in arr {
+                        let Some(rows) = lang.get("lyricContent").and_then(|x| x.as_array()) else {
+                            continue;
+                        };
+                        match lang.get("type").and_then(|x| x.as_i64()) {
+                            // 逐行翻译：第 i 行翻译 ↔ 第 i 条内容行（对齐全部行，同 LDDC）
+                            Some(1) => {
+                                for (i, row) in rows.iter().enumerate() {
+                                    let Some(l) = lines.get(i) else { break };
+                                    let text = row
+                                        .get(0)
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("")
+                                        .trim()
+                                        .to_string();
+                                    if text.is_empty() || !l.emittable() {
+                                        continue;
+                                    }
+                                    trans.push_str(&fmt_lrc_tag(l.start));
+                                    trans.push_str(&text);
+                                    trans.push('\n');
+                                }
+                            }
+                            // 逐字罗马音：词数组 ↔ 原文词按下标对齐；
+                            // 无内容行不占用罗马音下标（offset 跳过口径同 LDDC）
+                            Some(0) => {
+                                let mut offset = 0usize;
+                                for (i, l) in lines.iter().enumerate() {
+                                    if !l.emittable() {
+                                        offset += 1;
+                                        continue;
+                                    }
+                                    let Some(rwords) = rows.get(i - offset).and_then(|x| x.as_array())
+                                    else {
+                                        continue;
+                                    };
+                                    let mut s = String::new();
+                                    s.push_str(&fmt_lrc_tag(l.start));
+                                    for (j, w) in rwords.iter().enumerate() {
+                                        if j > 0 {
+                                            match l.words.get(j) {
+                                                Some((st, _)) => s.push_str(&fmt_lrc_tag(*st)),
+                                                // 原文词数少于罗马音词数：多余的丢弃
+                                                None => break,
+                                            }
+                                        }
+                                        s.push_str(w.as_str().unwrap_or(""));
+                                    }
+                                    s.push_str(&fmt_lrc_tag(l.end));
+                                    s.push('\n');
+                                    roma.push_str(&s);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Some(LyricResult {
+        lyric: Some(out),
+        trans: (!trans.is_empty()).then_some(trans),
+        roma: (!roma.is_empty()).then_some(roma),
+    })
 }
 
 // ---------------------------------------------------------------- 测试
@@ -1308,21 +1464,80 @@ const a = 1"#;
     #[test]
     fn krc_converts_to_word_lrc() {
         let krc = "[ti:晴天]\n[offset:0]\n[0,2250]<0,160,0>晴<160,160,0>天<320,160,0> <480,160,0>-\n[2250,2250]<0,450,0>词<450,450,0>：<900,450,0>周\n";
-        let out = krc_to_word_lrc(krc).expect("应转换成功");
+        let out = krc_to_lyric(krc).expect("应转换成功");
+        let lyric = out.lyric.expect("应产出主歌词");
         // 元数据原样保留
-        assert!(out.contains("[ti:晴天]"));
-        assert!(out.contains("[offset:0]"));
+        assert!(lyric.contains("[ti:晴天]"));
+        assert!(lyric.contains("[offset:0]"));
         // 内容行：词后跟绝对起点标签；行尾空文本结束标签
-        assert!(out.contains("[0:00.000]晴[0:00.160]天[0:00.320] [0:00.480]-[0:02.250]"));
-        assert!(out.contains("[0:02.250]词[0:02.700]：[0:03.150]周[0:04.500]"));
+        assert!(lyric.contains("[0:00.000]晴[0:00.160]天[0:00.320] [0:00.480]-[0:02.250]"));
+        assert!(lyric.contains("[0:02.250]词[0:02.700]：[0:03.150]周[0:04.500]"));
+        // 无 language 标签 → 无翻译 / 罗马音
+        assert!(out.trans.is_none() && out.roma.is_none());
     }
 
     #[test]
     fn krc_metadata_with_comma_stays_metadata() {
         let krc = "[al:叶惠美,精选]\n[0,1000]<0,500,0>歌\n";
-        let out = krc_to_word_lrc(krc).expect("应转换成功");
-        assert!(out.contains("[al:叶惠美,精选]"));
-        assert!(out.contains("[0:00.000]歌[0:01.000]"));
+        let out = krc_to_lyric(krc).expect("应转换成功");
+        let lyric = out.lyric.expect("应产出");
+        assert!(lyric.contains("[al:叶惠美,精选]"));
+        assert!(lyric.contains("[0:00.000]歌[0:01.000]"));
+    }
+
+    #[test]
+    fn krc_language_tag_yields_trans_and_roma() {
+        // language 标签：type 1 逐行翻译（第 i 行 ↔ 第 i 条内容行）、type 0 逐字罗马音
+        let lang = r#"{"content":[
+            {"type":1,"lyricContent":[["hello world"],["二行译文"]]},
+            {"type":0,"lyricContent":[["ni ","hao "],["shi ","jie "]]}
+        ]}"#;
+        let krc = format!(
+            "[ti:t]\n[language:{}]\n[0,1000]<0,500,0>你<500,500,0>好\n[1000,1000]<0,1000,0>世界\n",
+            base64::engine::general_purpose::STANDARD.encode(lang)
+        );
+        let out = krc_to_lyric(&krc).expect("应转换成功");
+        let trans = out.trans.expect("应有翻译");
+        assert!(trans.contains("[0:00.000]hello world"));
+        assert!(trans.contains("[0:01.000]二行译文"));
+        let roma = out.roma.expect("应有罗马音");
+        // 罗马音词用原文词起点：你@0 好@500 / 世界@1000，行尾结束标签
+        assert!(roma.contains("[0:00.000]ni [0:00.500]hao [0:01.000]"));
+        // 原文该行只有 1 个词（世界），罗马音多余的词丢弃（同 LDDC 口径）
+        assert!(roma.contains("[0:01.000]shi [0:02.000]"));
+    }
+
+    #[test]
+    fn krc_language_roma_skips_empty_lines_like_lddc() {
+        // 空内容行不占用罗马音下标（offset 口径同 LDDC）；翻译仍按原下标对齐
+        let lang = r#"{"content":[
+            {"type":1,"lyricContent":[["t1"],["t2"],["t3"]]},
+            {"type":0,"lyricContent":[["r1"],["r3"]]}
+        ]}"#;
+        let krc = format!(
+            "[language:{}]\n[0,1000]<0,1000,0>一\n[1000,1000]\n[2000,1000]<0,1000,0>三\n",
+            base64::engine::general_purpose::STANDARD.encode(lang)
+        );
+        let out = krc_to_lyric(&krc).expect("应转换成功");
+        let roma = out.roma.expect("应有罗马音");
+        assert!(roma.contains("[0:00.000]r1["));
+        assert!(roma.contains("[0:02.000]r3["));
+        let trans = out.trans.expect("应有翻译");
+        assert!(trans.contains("[0:00.000]t1"));
+        // 空行不显示：挂在它上面的翻译随之跳过
+        assert!(trans.contains("[0:02.000]t3"));
+        assert!(!trans.contains("t2"));
+    }
+
+    #[test]
+    fn krc_bom_and_plain_content_line_handled() {
+        // BOM 开头的文件 + 无词标签的纯文本内容行：BOM 剥除、纯文本行按行级输出
+        let krc = "\u{feff}[ti:t]\n[0,1000]纯文本行\n[1000,1000]<0,500,0>词\n";
+        let out = krc_to_lyric(krc).expect("应转换成功");
+        let lyric = out.lyric.expect("应产出");
+        assert!(lyric.contains("[ti:t]"));
+        assert!(lyric.contains("[0:00.000]纯文本行\n"));
+        assert!(lyric.contains("[0:01.000]词[0:02.000]"));
     }
 
     #[test]

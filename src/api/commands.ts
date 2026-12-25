@@ -248,9 +248,9 @@ export const api = {  // 来源管理
       platforms,
       limit: limit ?? null,
     }),
-  /** 按平台取歌词（kw/wy 公开接口）；返回标准 LRC 文本，无歌词为 null */
+  /** 按平台取歌词（kw/wy 公开接口 + kg KRC 解密）：主歌词与可选翻译/罗马音（同句起点对齐的标准 LRC），无歌词为 null */
   onlineLyric: (platform: string, songmid: string) =>
-    invoke<string | null>('online_lyric', { platform, songmid }),
+    invoke<{ lyric: string | null; trans: string | null; roma: string | null } | null>('online_lyric', { platform, songmid }),
   /** 登记远程代理目标（播放地址/封面），返回 token（music://remote/{token}、cover://online/{token}） */
   onlineProxyRegister: (url: string, headers: [string, string][]) =>
     invoke<string>('online_proxy_register', { url, headers }),

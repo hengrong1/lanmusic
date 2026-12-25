@@ -2,7 +2,7 @@ import { computed, markRaw, ref, watch } from 'vue'
 import { defineStore } from 'pinia'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import type { OnlineTrack, Track } from '@/types'
+import type { OnlineTrack, QrcLine, Track } from '@/types'
 import { isOnlineTrack } from '@/types'
 import { trackStreamUrl } from '@/api/scheme'
 import { api } from '@/api/commands'
@@ -20,7 +20,6 @@ import {
 } from '@/utils/lrc'
 import { looksBinaryish, looksLikeHexQrc, qrcToLrcLines } from '@/utils/qrc'
 import { insertNextAfter } from '@/utils/queue'
-import type { QrcLine } from '@/types'
 import { applyPowerGuard } from '@/composables/usePowerGuard'
 import { consumeSleepStop } from '@/composables/useSleepTimer'
 import {
@@ -129,7 +128,71 @@ export const usePlayerStore = defineStore('player', () => {
   let lyricsSeq = 0
   /** 歌词文本 → 解析应用（QRC 逐字 / 字级 LRC / 行级 LRC / 纯文本）；isStale 防旧回包写脏。
    *  库曲目（getLyrics → parseQrc）与在线曲目（脚本 lyric）共用这一条解析管线 */
-  async function applyLyricRaw(raw: string, isStale: () => boolean) {
+  /** 子歌词（翻译/音译）行与主歌词行的起点匹配容差：酷狗 KRC 转换是同毫秒精确对齐，
+   *  网易云 tlyric/romalrc 与 lrc 的时间戳有独立漂移（几十到几百毫秒），取「最近邻」时放宽 */
+  const SUB_MATCH_TOLERANCE_MS = 1500
+
+  /** 子歌词文本 → 起点时间(ms) → 文本 映射。逐字格式（酷狗 KRC 罗马音）优先按多标签
+   *  逐字解析，普通行级 LRC（翻译 / 网易云罗马音）退 parseLrc；空文本行跳过 */
+  function buildSubTimeMap(text?: string | null): Map<number, string> {
+    const map = new Map<number, string>()
+    if (!text) return map
+    const words = parseWordLrc(text)
+    if (words) {
+      for (const l of words) {
+        const t = l.text.trim()
+        if (t && !map.has(l.startTime)) map.set(l.startTime, t)
+      }
+      return map
+    }
+    const { lines, synced } = parseLrc(text)
+    if (synced) {
+      for (const l of lines) {
+        const t = l.text.trim()
+        if (t) map.set(Math.round(l.time * 1000), t)
+      }
+    }
+    return map
+  }
+
+  /** 按行起点时间把子歌词挂到主歌词行上（最近邻 ± 容差，单调推进）。
+   *  子歌词是独立解析的（不混进主文本），已挂过的行不覆盖 */
+  function attachSubsToLines(
+    lines: { startTime?: number; time?: number; translation?: string; transliteration?: string }[],
+    get: Map<number, string>,
+    key: 'translation' | 'transliteration',
+  ) {
+    if (!get.size || !lines.length) return
+    const entries = [...get.entries()].sort((a, b) => a[0] - b[0])
+    let cursor = 0
+    for (const [t, text] of entries) {
+      while (cursor < lines.length && (lines[cursor].startTime ?? (lines[cursor].time ?? 0) * 1000) < t - SUB_MATCH_TOLERANCE_MS) {
+        cursor++
+      }
+      let best = -1
+      let bestDt = Number.POSITIVE_INFINITY
+      for (let i = cursor; i < lines.length; i++) {
+        const st = lines[i].startTime ?? (lines[i].time ?? 0) * 1000
+        if (st > t + SUB_MATCH_TOLERANCE_MS) break
+        const dt = Math.abs(st - t)
+        if (dt < bestDt) {
+          bestDt = dt
+          best = i
+        }
+      }
+      if (best >= 0 && !lines[best][key]) lines[best][key] = text
+    }
+  }
+
+  async function applyLyricRaw(
+    raw: string,
+    isStale: () => boolean,
+    subs?: { trans?: string | null; roma?: string | null },
+  ) {
+    // 子歌词（在线歌词的翻译 / 罗马音）：与主歌词独立解析，解析主文本后按起点时间合并
+    const transMap = buildSubTimeMap(subs?.trans)
+    const romaMap = buildSubTimeMap(subs?.roma)
+    const hasSubs = transMap.size > 0 || romaMap.size > 0
     // QRC 逐字歌词优先（Rust 侧解密+解析，兼容新旧加密/明文/XML/行式）：
     // 行级时间轴复用现有滚动/跳转链路（偏移由 activeLyricIndex 统一处理），单词级另存供逐字高亮
     const qrc = await api.parseQrc(raw).catch(() => null)
@@ -137,6 +200,10 @@ export const usePlayerStore = defineStore('player', () => {
     if (qrc && qrc.length) {
       // 双语/音译歌词：同起点的副行并进上一行（与 parseWordLrc 同口径，两条链路行数口径一致）
       const folded = foldQrcSubLines(qrc)
+      if (hasSubs) {
+        attachSubsToLines(folded, romaMap, 'transliteration')
+        attachSubsToLines(folded, transMap, 'translation')
+      }
       lyricsWordLines.value = folded
       lyricsLines.value = qrcToLrcLines(folded)
       return
@@ -147,12 +214,20 @@ export const usePlayerStore = defineStore('player', () => {
     const wordLrc = parseWordLrc(raw)
     if (isStale()) return
     if (wordLrc && wordLrc.length) {
+      if (hasSubs) {
+        attachSubsToLines(wordLrc, romaMap, 'transliteration')
+        attachSubsToLines(wordLrc, transMap, 'translation')
+      }
       lyricsWordLines.value = wordLrc
       lyricsLines.value = qrcToLrcLines(wordLrc)
       return
     }
     const { lines, synced } = parseLrc(raw)
     if (synced) {
+      if (hasSubs) {
+        attachSubsToLines(lines, romaMap, 'transliteration')
+        attachSubsToLines(lines, transMap, 'translation')
+      }
       lyricsLines.value = lines
       return
     }
@@ -638,16 +713,24 @@ export const usePlayerStore = defineStore('player', () => {
     lyricsLoading.value = true
     try {
       const online = useOnlineSourcesStore()
-      let raw: string | null | undefined = (await online.resolveLyric(t.platform, t.musicInfo))?.lyric
+      let raw: string | null | undefined
+      let subs: { trans?: string | null; roma?: string | null } | undefined
+      // ① 音源脚本 lyric 动作（协议带 tlyric 翻译 / rlyric 罗马音，脚本实现才有值）
+      const scriptRes = await online.resolveLyric(t.platform, t.musicInfo).catch(() => null)
       if (seq !== onlineLoadSeq || current.value?.id !== t.id) return
+      if (scriptRes?.lyric) {
+        raw = scriptRes.lyric
+        subs = { trans: scriptRes.tlyric, roma: scriptRes.rlyric }
+      }
+      // ② 回退平台公开接口（kw/wy 行级 + kg KRC 逐字，Rust 侧已解析出翻译/罗马音）
       if (!raw) {
-        raw = await api
-          .onlineLyric(t.platform, t.songmid)
-          .catch(() => null)
+        const res = await api.onlineLyric(t.platform, t.songmid).catch(() => null)
         if (seq !== onlineLoadSeq || current.value?.id !== t.id) return
+        raw = res?.lyric ?? null
+        subs = res ? { trans: res.trans, roma: res.roma } : undefined
       }
       if (!raw) return
-      await applyLyricRaw(raw, () => seq !== onlineLoadSeq || current.value?.id !== t.id)
+      await applyLyricRaw(raw, () => seq !== onlineLoadSeq || current.value?.id !== t.id, subs)
     } catch {
       /* 脚本/接口都不支持：静默无歌词 */
     } finally {
@@ -667,16 +750,16 @@ export const usePlayerStore = defineStore('player', () => {
     onlineSrcLoading.value = true
     position.value = 0
     duration.value = t.duration ?? 0
-    // 在线曲目暂不落库：歌词尝试音源脚本的 lyric 动作（聚合脚本普遍实现了
-    // 全平台 lyric，尽管协议上只对 local 源声明；失败/超时则静默无歌词）
+    // 在线曲目不落库：歌词尝试音源脚本 lyric 动作，失败/超时回退平台公开接口
+    // （kw/wy 行级 + kg KRC 逐字，含翻译/罗马音）；副歌词开关按曲目 id 读取记忆
     lyricsLines.value = null
     lyricsPlain.value = null
     lyricsWordLines.value = null
     lyricsUnsupported.value = false
     lyricsLoading.value = false
     lyricOffset.value = 0
-    lyricTransliteration.value = false
-    lyricTranslation.value = false
+    lyricTransliteration.value = readLyricTransliteration(t.id)
+    lyricTranslation.value = readLyricTrans(t.id)
     localStorage.setItem(LS.lastPos, '0')
     const my = ++onlineLoadSeq
     const stale = () => my !== onlineLoadSeq || current.value?.id !== t.id
