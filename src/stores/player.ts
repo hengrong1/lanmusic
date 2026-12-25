@@ -511,6 +511,17 @@ export const usePlayerStore = defineStore('player', () => {
       )
       .catch(() => {})
     resetPlaybackState()
+    if (isOnlineTrack(current.value)) {
+      // 在线曲目：播放失败不自动跳下一首（用户明确要求停留原地，手动选歌继续）
+      toast(
+        tr('online.playFailedReason', {
+          title: current.value.title,
+          msg: `媒体错误 code=${mediaErr?.code ?? '?'}`,
+        }),
+        'error',
+      )
+      return
+    }
     toast(tr('toast.playFailed', { title: current.value.title }), 'error')
     // 连续失败保护：连续失败达上限就停下，不再顺着队列一路请求
     // （远端限流期间那样做会把封锁窗口不断续期，越跳越恢复不了）
@@ -615,18 +626,24 @@ export const usePlayerStore = defineStore('player', () => {
   /** 当前在线曲目的代理 token：换源成功后释放上一条，防 Rust 注册表无限增长 */
   let lastOnlineToken: string | null = null
 
-  /** 在线曲目歌词：走音源脚本 lyric 动作 → 同一解析管线；失败静默（无歌词） */
+  /** 在线曲目歌词：先尝试音源脚本 lyric 动作，失败则走平台公开歌词接口
+   *  （kw/wy 已接入；kg/tx 暂无）。都拿不到则静默无歌词 */
   async function loadOnlineLyrics(t: OnlineTrack, seq: number) {
     lyricsLoading.value = true
     try {
       const online = useOnlineSourcesStore()
-      const res = await online.resolveLyric(t.platform, t.musicInfo)
+      let raw: string | null | undefined = (await online.resolveLyric(t.platform, t.musicInfo))?.lyric
       if (seq !== onlineLoadSeq || current.value?.id !== t.id) return
-      const raw = res?.lyric
+      if (!raw) {
+        raw = await api
+          .onlineLyric(t.platform, t.songmid)
+          .catch(() => null)
+        if (seq !== onlineLoadSeq || current.value?.id !== t.id) return
+      }
       if (!raw) return
       await applyLyricRaw(raw, () => seq !== onlineLoadSeq || current.value?.id !== t.id)
     } catch {
-      /* 脚本不支持 lyric / 网络失败：静默无歌词 */
+      /* 脚本/接口都不支持：静默无歌词 */
     } finally {
       if (seq === onlineLoadSeq) lyricsLoading.value = false
     }
@@ -687,22 +704,12 @@ export const usePlayerStore = defineStore('player', () => {
       }
     } catch (err) {
       if (stale()) return
-      // 解析失败（脚本报错/无可用源/超时）：与 audio error 同一套兜底（提示 + 连续失败熔断）。
-      // toast 带上真实原因，方便判断是脚本问题还是网络/平台问题
+      // 解析失败：提示具体原因后**停留原地**（在线曲目不自动跳下一首——
+      // 失败往往是该曲的上游问题，顺延只会把整个队列都烧一遍）
       const msg = err instanceof Error ? err.message : String(err)
       api.frontendLog('warn', `[online] 解析播放地址失败 ${t.platform}/${t.songmid}: ${msg}`).catch(() => {})
       resetPlaybackState()
       toast(tr('online.playFailedReason', { title: t.title, msg }), 'error')
-      errorStreak++
-      if (errorStreak < MAX_AUTO_SKIP) {
-        autoSkipTimer = setTimeout(() => {
-          autoSkipTimer = null
-          next(true)
-        }, 400)
-      } else {
-        toast(tr('toast.playFailedTooMany', { count: errorStreak }), 'error')
-        errorStreak = 0
-      }
     }
   }
 

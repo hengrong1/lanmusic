@@ -244,14 +244,16 @@ export const useOnlineSourcesStore = defineStore('onlineSources', () => {
     return null
   }
 
-  /** 音质选择：优先用户偏好，脚本不支持时取其声明的最高档 */
+  /** 音质选择：「不限」= 交给脚本按其声明的最高档起解（脚本内部会逐级降级到实际可用档）；
+   *  指定档位脚本不支持时自动降级到其声明的最高档 */
   function pickQuality(preferred: string, qualitys: string[]): string {
-    if (qualitys.includes(preferred)) return preferred
-    const order = SUPPORT_QUALITYS
-    for (let i = order.length - 1; i >= 0; i--) {
-      if (qualitys.includes(order[i])) return order[i]
+    if (preferred === 'any' || !qualitys.includes(preferred)) {
+      for (let i = SUPPORT_QUALITYS.length - 1; i >= 0; i--) {
+        if (qualitys.includes(SUPPORT_QUALITYS[i])) return SUPPORT_QUALITYS[i]
+      }
+      return qualitys[qualitys.length - 1] ?? '128k'
     }
-    return qualitys[qualitys.length - 1] ?? '128k'
+    return preferred
   }
 
   /** 通用脚本请求：发 request 消息并等待回包（musicUrl / lyric 等共用） */

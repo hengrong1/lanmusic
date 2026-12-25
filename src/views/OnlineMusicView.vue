@@ -47,10 +47,12 @@ const PLATFORMS: PlatformDef[] = [
 ]
 const LS_QUALITY = 'lm.onlineQuality'
 const qualityItems = computed<SelectOption[]>(() =>
-  ['128k', '320k', 'flac', 'flac24bit'].map((q) => ({ value: q, label: qualityLabel(q) })),
+  ['any', '128k', '320k', 'flac', 'flac24bit'].map((q) => ({ value: q, label: qualityLabel(q) })),
 )
 function qualityLabel(q: string): string {
   switch (q) {
+    case 'any':
+      return '不限'
     case '128k':
       return '标准 128k'
     case '320k':
@@ -234,6 +236,8 @@ function fmtDuration(ms: number | null): string {
 }
 
 const hasScripts = computed(() => online.enabledScripts.length > 0)
+/** 当前音源脚本支持的平台集合：chips 据此显示「无源」状态（切换音源后自动跟随） */
+const supportedKeys = computed(() => new Set(online.platformSupport.keys()))
 const supportLabel = computed(() => {
   const entries = [...online.platformSupport.entries()]
   if (!entries.length) return ''
@@ -259,13 +263,13 @@ function goSourceSettings() {
           class="truncate text-xs text-zinc-400"
           v-tooltip="supportLabel"
         >{{ supportLabel }}</span>
-        <div class="ms-auto flex items-center gap-2">
-          <span class="text-xs text-zinc-400">{{ $t('online.quality') }}</span>
+        <div class="flex items-center gap-2 whitespace-nowrap">
+          <span class="shrink-0 whitespace-nowrap text-xs text-zinc-400">{{ $t('online.quality') }}</span>
           <BaseSelect
             :model-value="quality"
             :options="qualityItems"
             size="sm"
-            class="w-36"
+            class="w-40 shrink-0"
             @update:model-value="onQualityChange"
           />
         </div>
@@ -294,9 +298,17 @@ function goSourceSettings() {
               ? 'cursor-not-allowed border-zinc-200 text-zinc-300 dark:border-zinc-700 dark:text-zinc-600'
               : selected.has(p.key)
                 ? 'border-transparent bg-violet-500 text-white'
-                : 'hover-accent-border border-zinc-300 text-zinc-500 dark:border-zinc-600 dark:text-zinc-400'
+                : !supportedKeys.has(p.key)
+                  ? 'border-dashed border-zinc-200 text-zinc-400 dark:border-zinc-700 dark:text-zinc-500'
+                  : 'hover-accent-border border-zinc-300 text-zinc-500 dark:border-zinc-600 dark:text-zinc-400'
           "
-          v-tooltip="p.searchDisabled ? $t('online.platformDisabled') : ''"
+          v-tooltip="
+            p.searchDisabled
+              ? $t('online.platformDisabled')
+              : !supportedKeys.has(p.key)
+                ? $t('online.platformNoSource')
+                : ''
+          "
           @click="togglePlatform(p.key)"
         >
           {{ p.label }}

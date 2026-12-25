@@ -37,6 +37,7 @@ export default {
     selectPlatformFirst: 'Select at least one platform',
     searchAllFailed: 'All selected platforms failed. Try again later or pick another platform.',
     platformDisabled: 'MIGU public search is unavailable (rate-limited); its playback links can still be resolved by source scripts',
+    platformNoSource: 'Current source script does not support this platform: search works, playback needs source support',
     emptyTitle: 'No results found',
     emptyHint: 'Try another keyword or switch platforms',
     noScriptsTitle: 'No music source available',

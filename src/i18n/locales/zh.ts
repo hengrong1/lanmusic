@@ -37,6 +37,7 @@ export default {
     selectPlatformFirst: '请至少选择一个平台',
     searchAllFailed: '所选平台全部搜索失败，可稍后重试或换个平台',
     platformDisabled: '咪咕公开搜索接口暂不可用（风控），其播放地址仍可由音源脚本解析',
+    platformNoSource: '当前音源脚本不支持该平台：可搜索，但播放需要音源支持',
     emptyTitle: '没有找到相关歌曲',
     emptyHint: '换个关键词试试，或切换平台后再搜',
     noScriptsTitle: '还没有可用的音源',

@@ -3683,6 +3683,15 @@ pub async fn online_proxy_http(
         .map_err(|e| e.to_string())?
 }
 
+/// 按平台取歌词（kw/wy 公开接口；kg/tx 暂未接入）。返回标准 LRC 文本或 null。
+/// 必须 async + spawn_blocking：网络请求不能占主线程。
+#[tauri::command]
+pub async fn online_lyric(platform: String, songmid: String) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || crate::online::fetch_lyric(&platform, &songmid))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 /// 下载在线文件到用户选择的目录（流式落盘，进度经 `online:download-progress` 事件）。
 /// 必须 async + spawn_blocking。
 #[tauri::command]

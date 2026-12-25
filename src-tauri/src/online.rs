@@ -1014,6 +1014,74 @@ pub fn download_file(
     Ok(dest.display().to_string())
 }
 
+/// 按平台取歌词（kw/wy 公开接口；kg/tx 需要签名/解密暂未接入）。
+/// 返回标准 LRC 文本（行内时间戳），无歌词返回 None。
+pub fn fetch_lyric(platform: &str, songmid: &str) -> Result<Option<String>, String> {
+    if songmid.is_empty() {
+        return Ok(None);
+    }
+    let client = search_client();
+    match platform {
+        "kw" => {
+            // 酷我开放接口：逐行歌词数组 → 拼成标准 LRC
+            let url = format!(
+                "https://kuwo.cn/openapi/v1/www/lyric/getlyric?musicId={songmid}&httpsStatus=1"
+            );
+            let v: serde_json::Value = client
+                .get(&url)
+                .header("User-Agent", UA_DESKTOP)
+                .send()
+                .and_then(|r| r.error_for_status())
+                .and_then(|r| r.json())
+                .map_err(|e| format!("请求酷我歌词失败: {e}"))?;
+            if v.get("code").and_then(|x| x.as_i64()) != Some(200) {
+                return Ok(None);
+            }
+            let list = match v.pointer("/data/lrclist").and_then(|x| x.as_array()) {
+                Some(l) => l,
+                None => return Ok(None),
+            };
+            let mut out = String::new();
+            for item in list {
+                let line = item
+                    .get("lineLyric")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or_default();
+                let t = item
+                    .get("time")
+                    .and_then(|x| x.as_str())
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .unwrap_or(0.0);
+                let mm = (t / 60.0).floor() as i64;
+                let ss = t - (mm as f64) * 60.0;
+                out.push_str(&format!("[{mm:02}:{ss:05.2}]{line}\n"));
+            }
+            Ok(if out.is_empty() { None } else { Some(out) })
+        }
+        "wy" => {
+            // 网易云公开接口：lrc.lyric 即标准 LRC 文本
+            let url = format!(
+                "https://music.163.com/api/song/lyric?id={songmid}&lv=-1&tv=-1"
+            );
+            let v: serde_json::Value = client
+                .get(&url)
+                .header("User-Agent", UA_DESKTOP)
+                .header("Referer", "https://music.163.com/")
+                .send()
+                .and_then(|r| r.error_for_status())
+                .and_then(|r| r.json())
+                .map_err(|e| format!("请求网易云歌词失败: {e}"))?;
+            let lrc = v
+                .pointer("/lrc/lyric")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+            Ok(lrc)
+        }
+        _ => Ok(None),
+    }
+}
+
 // ---------------------------------------------------------------- 测试
 
 #[cfg(test)]

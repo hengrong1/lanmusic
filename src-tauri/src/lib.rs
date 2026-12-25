@@ -558,6 +558,7 @@ pub fn run() {
             commands::source_script_remove,
             commands::source_script_set_enabled,
             commands::online_search,
+            commands::online_lyric,
             commands::online_proxy_register,
             commands::online_proxy_release,
             commands::online_proxy_http,
