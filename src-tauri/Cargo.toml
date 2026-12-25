@@ -53,7 +53,9 @@ keyring = "4"
 image = { version = "0.25.10", features = ["jpeg", "png"] }
 quick-xml = "0.42.0"
 url = "2.5.8"
-reqwest = { version = "0.13.4", default-features = false, features = ["blocking", "json", "rustls"] }
+# gzip/deflate：对齐洛雪 needle 的 compressed:true 默认——脚本自带 accept-encoding 请求时
+# 透明解压响应体（否则脚本拿到 gzip 二进制，body 解析全废，表现为「洛雪能跑这里不能」）
+reqwest = { version = "0.13.4", default-features = false, features = ["blocking", "json", "rustls", "gzip", "deflate"] }
 percent-encoding = "2.3.2"
 # 在线音源：脚本网络桥响应体的二进制透传（base64 编解码，见 online.rs）
 base64 = "0.22"

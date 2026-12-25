@@ -488,10 +488,13 @@ function aesEncryptBlock(block: Uint8Array, w: Uint32Array, nr: number, out: Uin
         const a1 = s[i + 1]
         const a2 = s[i + 2]
         const a3 = s[i + 3]
-        s[i] = (xtime(a0) ^ (a1 << 1) ^ xtime(a1) ^ a2 ^ a3) & 0xff
-        s[i + 1] = (a0 ^ xtime(a1) ^ (a2 << 1) ^ xtime(a2) ^ a3) & 0xff
-        s[i + 2] = (a0 ^ a1 ^ xtime(a2) ^ (a3 << 1) ^ xtime(a3)) & 0xff
-        s[i + 3] = ((a0 << 1) ^ xtime(a0) ^ a1 ^ a2 ^ xtime(a3)) & 0xff
+        // 标准 MixColumns：b0=2a0⊕3a1⊕a2⊕a3，b1=a0⊕2a1⊕3a2⊕a3，b2=a0⊕a1⊕2a2⊕3a3，
+        // b3=3a0⊕a1⊕a2⊕2a3。GF(2^8) 里 3·x = xtime(x) ⊕ x——⚠️ 此前写成 (x<<1) ⊕ xtime(x)，
+        // x<0x80 时两项相同异或为 0（系数丢失），x≥0x80 时泄漏高位，密文完全错误
+        s[i] = (xtime(a0) ^ xtime(a1) ^ a1 ^ a2 ^ a3) & 0xff
+        s[i + 1] = (a0 ^ xtime(a1) ^ xtime(a2) ^ a2 ^ a3) & 0xff
+        s[i + 2] = (a0 ^ a1 ^ xtime(a2) ^ xtime(a3) ^ a3) & 0xff
+        s[i + 3] = (xtime(a0) ^ a0 ^ a1 ^ a2 ^ xtime(a3)) & 0xff
       }
     }
     // AddRoundKey
@@ -567,13 +570,13 @@ function asBytes(v: string | Uint8Array): Uint8Array {
   return typeof v === 'string' ? textEncoder.encode(v) : v
 }
 
-/** 解析 openssl 模式名（aes-{128,192,256}-{ecb,cbc}[...后缀]） */
-function parseAesMode(mode: string): { nr: number; cbc: boolean } | null {
-  const m = /^aes-(128|192|256)-(ecb|cbc)/i.exec(String(mode))
+/** 解析 openssl 模式名（aes-{128,192,256}-{ecb,cbc,cfb,cfb8,ctr,ofb}[...后缀]） */
+function parseAesMode(mode: string): { nr: number; bits: number; mode: 'ecb' | 'cbc' | 'cfb' | 'cfb8' | 'ctr' | 'ofb' } | null {
+  const m = /^aes-(128|192|256)-(ecb|cbc|cfb8|cfb|ctr|ofb)\b/i.exec(String(mode))
   if (!m) return null
   const bits = Number(m[1])
   const nr = bits / 32 + 6
-  return { nr, cbc: m[2].toLowerCase() === 'cbc' }
+  return { nr, bits, mode: m[2].toLowerCase() as 'ecb' | 'cbc' | 'cfb' | 'cfb8' | 'ctr' | 'ofb' }
 }
 
 function pkcs7Pad(data: Uint8Array): Uint8Array {
@@ -594,26 +597,86 @@ function pkcs7Unpad(data: Uint8Array): Uint8Array {
   return data.subarray(0, data.length - pad)
 }
 
+// ---------------------------------------------------------------- 流模式（CFB/CFB8/CTR/OFB）
+
+/** CFB：寄存器 = ECB(寄存器)，输出 = 数据 ⊕ 寄存器流；寄存器左移段长后回填密文（加解密同式） */
+function aesCfb(data: Uint8Array, w: Uint32Array, nr: number, iv: Uint8Array, encrypt: boolean, segment: number): Uint8Array {
+  const out = new Uint8Array(data.length)
+  const reg = new Uint8Array(iv)
+  const ks = new Uint8Array(16)
+  const feed = encrypt ? out : data
+  for (let pos = 0; pos < data.length; pos += segment) {
+    const seg = Math.min(segment, data.length - pos)
+    aesEncryptBlock(reg, w, nr, ks, 0)
+    for (let i = 0; i < seg; i++) out[pos + i] = data[pos + i] ^ ks[i]
+    reg.copyWithin(0, seg)
+    for (let i = 0; i < seg; i++) reg[reg.length - seg + i] = feed[pos + i]
+  }
+  return out
+}
+
+/** CTR：计数器整块大端 +1 生成密钥流，输出 = 数据 ⊕ 密钥流（加解密同式） */
+function aesCtr(data: Uint8Array, w: Uint32Array, nr: number, counter: Uint8Array): Uint8Array {
+  const out = new Uint8Array(data.length)
+  const ctr = new Uint8Array(counter)
+  const ks = new Uint8Array(16)
+  for (let off = 0; off < data.length; off += 16) {
+    aesEncryptBlock(ctr, w, nr, ks, 0)
+    const n = Math.min(16, data.length - off)
+    for (let i = 0; i < n; i++) out[off + i] = data[off + i] ^ ks[i]
+    for (let i = 15; i >= 0; i--) {
+      ctr[i] = (ctr[i] + 1) & 0xff
+      if (ctr[i] !== 0) break
+    }
+  }
+  return out
+}
+
+/** OFB：密钥流自身不断 ECB 前移，输出 = 数据 ⊕ 密钥流（加解密同式） */
+function aesOfb(data: Uint8Array, w: Uint32Array, nr: number, iv: Uint8Array): Uint8Array {
+  const out = new Uint8Array(data.length)
+  const ks = new Uint8Array(iv)
+  const blk = new Uint8Array(16)
+  for (let off = 0; off < data.length; off += 16) {
+    aesEncryptBlock(ks, w, nr, blk, 0)
+    const n = Math.min(16, data.length - off)
+    for (let i = 0; i < n; i++) out[off + i] = data[off + i] ^ blk[i]
+    ks.set(blk)
+  }
+  return out
+}
+
 /** AES 加密（洛雪 utils.crypto.aesEncrypt：Buffer, mode, key, iv → Buffer） */
 function aesEncrypt(data: string | Uint8Array, mode: string, key: string | Uint8Array, iv?: string | Uint8Array): Uint8Array {
   const parsed = parseAesMode(mode)
-  if (!parsed) throw new Error(`不支持的 AES 模式: ${mode}（支持 aes-128/192/256-cbc/ecb）`)
+  if (!parsed) throw new Error(`不支持的 AES 模式: ${mode}（支持 aes-128/192/256-cbc/ecb/cfb/cfb8/ctr/ofb）`)
   const keyBytes = asBytes(key)
-  if (keyBytes.length !== parsed.nr * 4 + 16) {
-    throw new Error(`AES 密钥长度应为 ${parsed.nr * 4 + 16} 字节，实际 ${keyBytes.length}`)
+  // 密钥长度 = 位数 / 8（aes-128/192/256 → 16/24/32 字节）。
+  // ⚠️ 此前误写成 nr*4+16（aes-128 算出 56）——所有合法密钥都被拒，
+  // 任何用 utils.crypto.aesEncrypt 的脚本必然抛异常（表现为洛雪能跑这里不能）
+  if (keyBytes.length !== parsed.bits / 8) {
+    throw new Error(`AES 密钥长度应为 ${parsed.bits / 8} 字节，实际 ${keyBytes.length}`)
   }
   const w = aesKeyExpansion(keyBytes)
+  const ivBytes = asBytes(iv ?? '')
+  if (parsed.mode === 'cfb' || parsed.mode === 'cfb8' || parsed.mode === 'ctr' || parsed.mode === 'ofb') {
+    if (ivBytes.length !== 16) throw new Error(`${parsed.mode} 模式 IV 应为 16 字节，实际 ${ivBytes.length}`)
+    const dataBytes = asBytes(data)
+    const seg = parsed.mode === 'cfb8' ? 1 : 16
+    if (parsed.mode === 'cfb' || parsed.mode === 'cfb8') return aesCfb(dataBytes, w, parsed.nr, ivBytes, true, seg)
+    if (parsed.mode === 'ctr') return aesCtr(dataBytes, w, parsed.nr, ivBytes)
+    return aesOfb(dataBytes, w, parsed.nr, ivBytes)
+  }
   const plain = pkcs7Pad(asBytes(data))
   const out = new Uint8Array(plain.length)
   let prev = new Uint8Array(16)
-  if (parsed.cbc) {
-    const ivBytes = asBytes(iv ?? '')
+  if (parsed.mode === 'cbc') {
     if (ivBytes.length !== 16) throw new Error(`CBC 模式 IV 应为 16 字节，实际 ${ivBytes.length}`)
     prev = new Uint8Array(ivBytes)
   }
   for (let off = 0; off < plain.length; off += 16) {
     const block = plain.subarray(off, off + 16)
-    if (parsed.cbc) {
+    if (parsed.mode === 'cbc') {
       const xored = new Uint8Array(16)
       for (let i = 0; i < 16; i++) xored[i] = block[i] ^ prev[i]
       aesEncryptBlock(xored, w, parsed.nr, out, off)
@@ -628,25 +691,33 @@ function aesEncrypt(data: string | Uint8Array, mode: string, key: string | Uint8
 /** AES 解密（洛雪官方 API 无此方法，为第三方脚本兼容补齐） */
 function aesDecrypt(data: string | Uint8Array, mode: string, key: string | Uint8Array, iv?: string | Uint8Array): Uint8Array {
   const parsed = parseAesMode(mode)
-  if (!parsed) throw new Error(`不支持的 AES 模式: ${mode}（支持 aes-128/192/256-cbc/ecb）`)
+  if (!parsed) throw new Error(`不支持的 AES 模式: ${mode}（支持 aes-128/192/256-cbc/ecb/cfb/cfb8/ctr/ofb）`)
   const keyBytes = asBytes(key)
-  if (keyBytes.length !== parsed.nr * 4 + 16) {
-    throw new Error(`AES 密钥长度应为 ${parsed.nr * 4 + 16} 字节，实际 ${keyBytes.length}`)
+  if (keyBytes.length !== parsed.bits / 8) {
+    throw new Error(`AES 密钥长度应为 ${parsed.bits / 8} 字节，实际 ${keyBytes.length}`)
   }
   const w = aesKeyExpansion(keyBytes)
+  const ivBytes = asBytes(iv ?? '')
+  if (parsed.mode === 'cfb' || parsed.mode === 'cfb8' || parsed.mode === 'ctr' || parsed.mode === 'ofb') {
+    if (ivBytes.length !== 16) throw new Error(`${parsed.mode} 模式 IV 应为 16 字节，实际 ${ivBytes.length}`)
+    const dataBytes = asBytes(data)
+    const seg = parsed.mode === 'cfb8' ? 1 : 16
+    if (parsed.mode === 'cfb' || parsed.mode === 'cfb8') return aesCfb(dataBytes, w, parsed.nr, ivBytes, false, seg)
+    if (parsed.mode === 'ctr') return aesCtr(dataBytes, w, parsed.nr, ivBytes)
+    return aesOfb(dataBytes, w, parsed.nr, ivBytes)
+  }
   const cipher = asBytes(data)
   if (cipher.length === 0 || cipher.length % 16 !== 0) throw new Error('AES 密文长度必须是 16 的倍数')
   const out = new Uint8Array(cipher.length)
   let prev = new Uint8Array(16)
-  if (parsed.cbc) {
-    const ivBytes = asBytes(iv ?? '')
+  if (parsed.mode === 'cbc') {
     if (ivBytes.length !== 16) throw new Error(`CBC 模式 IV 应为 16 字节，实际 ${ivBytes.length}`)
     prev = new Uint8Array(ivBytes)
   }
   for (let off = 0; off < cipher.length; off += 16) {
     const block = new Uint8Array(16)
     aesDecryptBlock(cipher.subarray(off, off + 16), w, parsed.nr, block, 0)
-    if (parsed.cbc) {
+    if (parsed.mode === 'cbc') {
       for (let i = 0; i < 16; i++) block[i] ^= prev[i]
       prev.set(cipher.subarray(off, off + 16))
     }
@@ -733,28 +804,16 @@ function parseRsaPublicKey(key: string): { n: bigint; e: bigint } {
   throw new Error('RSA 公钥格式非法')
 }
 
-/** RSA PKCS#1 v1.5 加密（洛雪 utils.crypto.rsaEncrypt：node publicEncrypt 默认填充） */
+/** RSA 加密（洛雪 utils.crypto.rsaEncrypt 语义，见 lx-music-desktop userApi/renderer/preload.js）：
+ *  明文前补零到模长后**裸加密**（node publicEncrypt({ padding: RSA_NO_PADDING })），
+ *  无 PKCS#1 填充——此前误实现为 PKCS#1 v1.5，密文与洛雪完全不同，
+ *  依赖它做请求签名/票据的中转服务一律拒绝（race 链失败） */
 function rsaEncrypt(data: string | Uint8Array, key: string): Uint8Array {
   const { n, e } = parseRsaPublicKey(key)
   const k = (n.toString(16).length + 1) >> 1 // 模数字节长度（向上取整）
   const msg = asBytes(data)
-  if (msg.length > k - 11) throw new Error('RSA 明文过长')
-  // EM = 0x00 || 0x02 || PS(≥8 随机非零) || 0x00 || D
-  const em = new Uint8Array(k)
-  const psLen = k - msg.length - 3
-  const rng = new Uint8Array(psLen)
-  crypto.getRandomValues(rng)
-  for (let i = 0; i < psLen; i++) {
-    // 随机非零字节
-    let v = rng[i] || 1
-    if (v === 0) v = 1
-    em[2 + i] = v
-  }
-  em[0] = 0
-  em[1] = 2
-  em[2 + psLen] = 0
-  em.set(msg, 3 + psLen)
-  const m = bytesToBigInt(em)
+  if (msg.length > k) throw new Error('RSA 明文过长')
+  const m = bytesToBigInt(msg)
   const c = modPow(m, e, n)
   return bigIntToBytes(c, k)
 }
@@ -795,6 +854,39 @@ interface ScriptInstance {
 const EVENT_NAMES = { request: 'request', inited: 'inited', updateAlert: 'updateAlert' } as const
 
 const activeScripts = new Map<number, ScriptInstance>()
+
+// 脚本 console → 主线程日志转发：混淆脚本的单链错误只打到 console（race/chain 包装
+// 会吞掉异常），这些输出是「洛雪能跑这里不能」类问题的唯一现场线索。
+// 转发同时保留原行为（脚本可能依赖自己的输出做调试）。
+// 上限：此前脚本刷 console 只影响调试器，转发后新增了 postMessage + 落盘两条输出面，
+// 防病态脚本 console 死循环把日志撑爆；到限后停止转发（原生输出仍在）。
+let forwardedLogs = 0
+const MAX_FORWARDED_LOGS = 300
+for (const level of ['log', 'info', 'warn', 'error', 'debug'] as const) {
+  const native = console[level].bind(console)
+  console[level] = (...args: unknown[]) => {
+    native(...args)
+    if (forwardedLogs >= MAX_FORWARDED_LOGS) return
+    forwardedLogs++
+    if (forwardedLogs === MAX_FORWARDED_LOGS) {
+      post({
+        type: 'log',
+        level: 'warn',
+        msg: `脚本 console 转发已达上限（${MAX_FORWARDED_LOGS} 条），后续输出不再写入日志`,
+      })
+      return
+    }
+    try {
+      const text = args
+        .map((a) => (typeof a === 'string' ? a : JSON.stringify(a) ?? String(a)))
+        .join(' ')
+        .slice(0, 400)
+      post({ type: 'log', level: level === 'debug' ? 'info' : level, msg: text })
+    } catch {
+      /* 序列化失败不影响原输出 */
+    }
+  }
+}
 let httpSeq = 0
 
 function post(msg: Record<string, unknown>): void {
@@ -829,43 +921,56 @@ function verifyRequestResult(action: string, res: unknown): unknown {
 function createLxApi(instance: ScriptInstance) {
   const pendingAlert = () => instance.updateAlertShown
   return {
-    version: '1.1.0',
+    // 洛雪桌面版 preload.js 报 2.0.0：混淆脚本常按版本分支选新/旧接口，报旧版本会走错策略
+    version: '2.0.0',
     env: 'desktop',
     EVENT_NAMES,
     currentScriptInfo: { ...instance.meta },
     on(eventName: string, handler: (args: { source: string; action: string; info: unknown }) => Promise<unknown>) {
-      if (eventName !== EVENT_NAMES.request) return
+      if (eventName !== EVENT_NAMES.request) {
+        // 洛雪口径：on/send 均返回 Promise
+        return Promise.reject(new Error('The event is not supported: ' + eventName))
+      }
       instance.requestHandler = handler
+      return Promise.resolve()
     },
     send(eventName: string, datas?: Record<string, unknown>) {
-      if (eventName === EVENT_NAMES.inited) {
-        instance.inited = true
-        // sources 先做一次 JSON 净化：脚本上报对象里若混入函数等不可克隆值，
-        // postMessage 会抛 DataCloneError 直接炸掉脚本装载
-        let sources: unknown = {}
-        try {
-          sources = JSON.parse(JSON.stringify(datas?.sources ?? {}))
-        } catch {
-          sources = {}
+      // 洛雪口径：send 返回 Promise（inited 重复调用 reject）
+      return new Promise<void>((resolve, reject) => {
+        if (eventName === EVENT_NAMES.inited) {
+          if (instance.inited) return reject(new Error('Script is inited'))
+          instance.inited = true
+          // sources 先做一次 JSON 净化：脚本上报对象里若混入函数等不可克隆值，
+          // postMessage 会抛 DataCloneError 直接炸掉脚本装载
+          let sources: unknown = {}
+          try {
+            sources = JSON.parse(JSON.stringify(datas?.sources ?? {}))
+          } catch {
+            sources = {}
+          }
+          post({
+            type: 'inited',
+            scriptId: instance.scriptId,
+            sources,
+            openDevTools: datas?.openDevTools === true,
+          })
+          resolve()
+        } else if (eventName === EVENT_NAMES.updateAlert) {
+          if (pendingAlert()) throw new Error('updateAlert 每次运行脚本只能调用一次')
+          instance.updateAlertShown = true
+          const data = datas as { log?: unknown; updateUrl?: unknown } | undefined
+          if (!data || typeof data.log !== 'string') throw new Error('parameter format error.')
+          post({
+            type: 'update-alert',
+            scriptId: instance.scriptId,
+            log: data.log.slice(0, 1024),
+            updateUrl: typeof data.updateUrl === 'string' ? data.updateUrl.slice(0, 1024) : null,
+          })
+          resolve()
+        } else {
+          reject(new Error('Unknown event name: ' + eventName))
         }
-        post({
-          type: 'inited',
-          scriptId: instance.scriptId,
-          sources,
-          openDevTools: datas?.openDevTools === true,
-        })
-      } else if (eventName === EVENT_NAMES.updateAlert) {
-        if (pendingAlert()) throw new Error('updateAlert 每次运行脚本只能调用一次')
-        instance.updateAlertShown = true
-        const data = datas as { log?: unknown; updateUrl?: unknown } | undefined
-        if (!data || typeof data.log !== 'string') throw new Error('parameter format error.')
-        post({
-          type: 'update-alert',
-          scriptId: instance.scriptId,
-          log: data.log.slice(0, 1024),
-          updateUrl: typeof data.updateUrl === 'string' ? data.updateUrl.slice(0, 1024) : null,
-        })
-      }
+      })
     },
     request(url: string, options: Record<string, unknown> | undefined, callback: (err: Error | null, resp?: unknown, body?: unknown) => void) {
       const httpId = ++httpSeq
@@ -948,11 +1053,32 @@ function createLxApi(instance: ScriptInstance) {
       },
       crypto: {
         md5: (str: string | Uint8Array) => md5Hex(str),
-        aesEncrypt: (buffer: string | Uint8Array, mode: string, key: string | Uint8Array, iv?: string | Uint8Array) =>
-          wrapBuffer(aesEncrypt(buffer, mode, key, iv)),
-        aesDecrypt: (buffer: string | Uint8Array, mode: string, key: string | Uint8Array, iv?: string | Uint8Array) =>
-          wrapBuffer(aesDecrypt(buffer, mode, key, iv)),
-        rsaEncrypt: (buffer: string | Uint8Array, key: string) => wrapBuffer(rsaEncrypt(buffer, key)),
+        aesEncrypt: (buffer: string | Uint8Array, mode: string, key: string | Uint8Array, iv?: string | Uint8Array) => {
+          try {
+            return wrapBuffer(aesEncrypt(buffer, mode, key, iv))
+          } catch (err) {
+            // 加密失败要留痕：脚本 race/chain 的单链错误都会被脚本自己吞掉，
+            // 只有这里能看到「哪个模式/密钥长度不支持」这类根因
+            post({ type: 'log', level: 'warn', msg: `aesEncrypt 失败 mode=${mode}: ${(err as Error)?.message ?? err}` })
+            throw err
+          }
+        },
+        aesDecrypt: (buffer: string | Uint8Array, mode: string, key: string | Uint8Array, iv?: string | Uint8Array) => {
+          try {
+            return wrapBuffer(aesDecrypt(buffer, mode, key, iv))
+          } catch (err) {
+            post({ type: 'log', level: 'warn', msg: `aesDecrypt 失败 mode=${mode}: ${(err as Error)?.message ?? err}` })
+            throw err
+          }
+        },
+        rsaEncrypt: (buffer: string | Uint8Array, key: string) => {
+          try {
+            return wrapBuffer(rsaEncrypt(buffer, key))
+          } catch (err) {
+            post({ type: 'log', level: 'warn', msg: `rsaEncrypt 失败: ${(err as Error)?.message ?? err}` })
+            throw err
+          }
+        },
         randomBytes: (size: number) => {
           const out = new Uint8Array(Math.max(0, Math.floor(size)))
           crypto.getRandomValues(out)

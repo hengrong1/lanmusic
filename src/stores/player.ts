@@ -851,6 +851,10 @@ export const usePlayerStore = defineStore('player', () => {
     playStartTick = performance.now()
     buffering.value = true
     onlineSrcLoading.value = true
+    // 解析前先停掉正在播的旧曲：解析是秒级异步，期间旧曲继续出声像「点了没反应」；
+    // 解析失败更要停——UI 已切到新曲、旧曲还在响 = 「标题/封面是新歌、放出来的是别的歌」
+    cancelFade()
+    if (!audio.paused) audio.pause()
     position.value = 0
     duration.value = t.duration ?? 0
     // 在线曲目不落库：歌词按 loadOnlineLyrics 的优先级（kg 内置 KRC 逐字优先，
@@ -943,6 +947,15 @@ export const usePlayerStore = defineStore('player', () => {
       return
     }
     if (audio.paused) {
+      // 解析失败/清场后元素无 src：按播放 = 对当前曲重新解析一次（而不是把
+      // 旧地址再放一遍——那是「播的是别的歌」的另一个来源）
+      if (!audio.currentSrc) {
+        if (current.value) {
+          cancelFade()
+          load(current.value)
+        }
+        return
+      }
       cancelFade()
       timelineVolume = 0 // 淡入起点
       applyOutput()
@@ -1096,8 +1109,19 @@ export const usePlayerStore = defineStore('player', () => {
     muted.value = !muted.value
   }
 
-  /** 播放失败兜底：清掉坏歌残留的时长/进度（queue/index 已指向坏歌，不能留上一首的值误导 UI） */
+  /** 播放失败兜底：清掉坏歌残留的时长/进度（queue/index 已指向坏歌，不能留上一首的值误导 UI）。
+   *  必须真正停掉音频并清 src：失败后 UI 已指向新曲目——旧 src 继续出声就是
+   *  「标题/封面是新歌、放出来的却是别的歌」；不清 src，随后按播放键还会把旧歌地址再放一遍 */
   function resetPlaybackState() {
+    cancelFade()
+    cancelCanplayRetry()
+    audio.pause()
+    audio.removeAttribute('src')
+    try {
+      audio.load() // 无 src 的 load() 干净重置元素，不发 error
+    } catch {
+      /* ignore */
+    }
     position.value = 0
     duration.value = 0
     buffering.value = false

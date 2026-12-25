@@ -231,6 +231,14 @@ export const useOnlineSourcesStore = defineStore('onlineSources', () => {
         // 结果回包时 worker 已不再等待，无副作用
         break
       }
+      case 'log': {
+        // worker 内部诊断（如 utils.crypto 失败的模式/密钥细节）：脚本自己的
+        // race/chain 会吞掉单链错误，只有这里能看到根因。
+        // 级别按原样映射（console.log 是脚本的常规输出，不该在日志里虚标 warn）
+        const level = msg.level === 'error' ? 'error' : msg.level === 'warn' ? 'warn' : 'info'
+        api.frontendLog(level, `[worker] ${String(msg.msg ?? '')}`).catch(() => {})
+        break
+      }
       case 'update-alert': {
         const log = String(msg.log ?? '')
         const scriptId = Number(msg.scriptId)

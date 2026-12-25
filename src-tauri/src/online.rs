@@ -1037,6 +1037,9 @@ pub fn bridge_client() -> &'static reqwest::blocking::Client {
         reqwest::blocking::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::limited(5))
+            // 对齐洛雪 needle：HTTP/1.1 only。reqwest 默认按 ALPN 协商 h2，部分平台网关
+            // （酷狗/网易云等）对 h2 与 1.1 的响应行为不同，会造成「洛雪能跑这里不能」
+            .http1_only()
             .build()
             .expect("构建网络桥 HTTP 客户端失败")
     })
@@ -1069,7 +1072,10 @@ pub fn bridge_http(req: ProxyHttpRequest) -> Result<ProxyHttpResponse, String> {
     }
     let timeout = Duration::from_millis(req.timeout_ms.unwrap_or(20_000).clamp(1, 60_000));
     r = r.timeout(timeout);
-    let resp = r.send().map_err(|e| format!("请求失败: {e}"))?;
+    let resp = r.send().map_err(|e| {
+        log::warn!("[音源桥] {} 请求失败: {e}", req.url);
+        format!("请求失败: {e}")
+    })?;
     let status = resp.status();
     let status_message = status.canonical_reason().unwrap_or("").to_string();
     let headers: Vec<(String, String)> = resp
@@ -1081,6 +1087,19 @@ pub fn bridge_http(req: ProxyHttpRequest) -> Result<ProxyHttpResponse, String> {
     resp.take(BRIDGE_BODY_CAP)
         .read_to_end(&mut bytes)
         .map_err(|e| format!("读取响应失败: {e}"))?;
+    // 音源脚本流量留痕：中转服务的状态/响应采样是「洛雪能跑这里不能」类问题的关键一线
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(120)])
+        .replace(['\n', '\r', '\t'], " ")
+        .trim()
+        .to_string();
+    log::info!(
+        "[音源桥] {} {} -> {} ({}B) | {}",
+        req.method,
+        req.url,
+        status,
+        bytes.len(),
+        head
+    );
     let body_text = String::from_utf8_lossy(&bytes).into_owned();
     Ok(ProxyHttpResponse {
         status: status.as_u16(),
