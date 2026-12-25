@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { open as openDialog } from '@tauri-apps/plugin-dialog'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import { getVersion } from '@tauri-apps/api/app'
+import { downloadDir as sysDownloadDir } from '@tauri-apps/api/path'
 import { DatabaseIcon as HardDriveBold } from '@solar-icons/vue/bold/database'
 import { GlobeIcon as GlobeBold } from '@solar-icons/vue/bold/globe'
 import { MagnifierIcon as SearchBold } from '@solar-icons/vue/bold/magnifier'
@@ -208,6 +209,26 @@ const importOpen = ref(false)
 const importUrl = ref('')
 const importText = ref('')
 const importing = ref(false)
+
+// ---- 在线下载目录偏好 ----
+/** 浏览选择下载目录（对话框预填当前值；未设置时默认系统下载目录） */
+async function browseDownloadDir() {
+  const picked = await openDialog({
+    directory: true,
+    multiple: false,
+    defaultPath: onlineStore.downloadDir || undefined,
+  })
+  if (typeof picked === 'string' && picked) await onlineStore.setDownloadDir(picked)
+}
+
+/** 勾选「默认下载到该目录」：目录为空时自动填系统下载目录 */
+async function toggleDownloadUseDefault(on: boolean) {
+  if (on && !onlineStore.downloadDir) {
+    const dir = await sysDownloadDir()
+    if (dir) await onlineStore.setDownloadDir(dir)
+  }
+  await onlineStore.setDownloadUseDefault(on)
+}
 
 onMounted(() => {
   void onlineStore.init()
@@ -1549,6 +1570,38 @@ const showWebdavLimits = computed(() => showWebdav.value || library.sources.some
                   class="rounded-xl border border-dashed border-zinc-200 p-6 text-center text-sm text-zinc-400 dark:border-zinc-700"
                 >
                   {{ t('online.emptyScripts') }}
+                </div>
+              </div>
+            </section>
+
+            <!-- 下载偏好：默认目录 + 静默下载开关 -->
+            <section>
+              <div class="rounded-2xl border border-zinc-200 bg-white p-4 shadow-sm dark:border-zinc-800 dark:bg-zinc-900">
+                <div class="flex items-center gap-3">
+                  <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-zinc-100 text-zinc-500 dark:bg-zinc-800 dark:text-zinc-400">
+                    <FolderOpen class="h-4.5 w-4.5" />
+                  </div>
+                  <div class="min-w-0 flex-1">
+                    <p class="text-sm font-medium text-zinc-800 dark:text-zinc-100">{{ t('settings.downloadDir') }}</p>
+                    <p
+                      class="mt-0.5 truncate text-xs text-zinc-400"
+                      v-tooltip="onlineStore.downloadDir || t('settings.downloadDirPlaceholder')"
+                    >{{ onlineStore.downloadDir || t('settings.downloadDirPlaceholder') }}</p>
+                  </div>
+                  <BaseButton size="sm" variant="outline" @click="browseDownloadDir">
+                    {{ t('settings.downloadDirBrowse') }}
+                  </BaseButton>
+                </div>
+                <div class="mt-3 flex items-center gap-3 border-t border-zinc-100 pt-3 dark:border-zinc-800">
+                  <div class="min-w-0 flex-1">
+                    <p class="text-sm text-zinc-700 dark:text-zinc-200">{{ t('settings.downloadUseDefault') }}</p>
+                    <p class="mt-0.5 text-xs text-zinc-400">{{ t('settings.downloadUseDefaultHint') }}</p>
+                  </div>
+                  <BaseSwitch
+                    :model-value="onlineStore.downloadUseDefault"
+                    size="sm"
+                    @update:model-value="toggleDownloadUseDefault"
+                  />
                 </div>
               </div>
             </section>

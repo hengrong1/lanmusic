@@ -406,6 +406,8 @@ pub struct OnlineSearchResult {
     pub album: Option<String>,
     pub album_pic: Option<String>,
     pub duration_ms: Option<i64>,
+    /// 发行年份（搜索接口直接给出时提取；kw/tx 无此字段为 None）
+    pub year: Option<String>,
     pub music_info: serde_json::Value,
 }
 
@@ -586,6 +588,7 @@ fn search_kw(
             album,
             album_pic,
             duration_ms,
+            year: None,
             music_info,
         });
     }
@@ -634,6 +637,8 @@ fn search_kg(
         let album_pic = get_str(item, "Image")
             .filter(|s| !s.is_empty())
             .map(|s| s.replace("{size}", "480"));
+        // 发行年份：PublishDate 形如 "2018-08-17"
+        let year = get_str(item, "PublishDate").and_then(|s| s.get(..4).map(|s| s.to_string()));
         let music_info = serde_json::json!({
             "songmid": hash_lc,
             "hash": hash_lc,
@@ -653,6 +658,7 @@ fn search_kg(
             album,
             album_pic,
             duration_ms,
+            year,
             music_info,
         });
     }
@@ -728,6 +734,7 @@ fn search_tx(
             album,
             album_pic,
             duration_ms,
+            year: None,
             music_info,
         });
     }
@@ -785,6 +792,12 @@ fn search_wy(
             .and_then(|x| x.as_i64())
             .map(|x| x.to_string());
         let duration_ms = item.get("duration").and_then(|x| x.as_i64());
+        // 发行年份：album.publishTime 为 Unix 毫秒时间戳
+        let year = item
+            .get("album")
+            .and_then(|a| a.get("publishTime"))
+            .and_then(|x| x.as_i64())
+            .and_then(year_from_unix_ms);
         // 该接口不返回 picUrl（封面 id 需要加密路径才能拼出图床地址），v1 置空
         let music_info = serde_json::json!({
             "songmid": songmid,
@@ -806,10 +819,23 @@ fn search_wy(
             album,
             album_pic: None,
             duration_ms,
+            year,
             music_info,
         });
     }
     Ok(out)
+}
+
+/// Unix 毫秒时间戳 → 公历年份（civil_from_days 算法，无 chrono 依赖）
+fn year_from_unix_ms(ms: i64) -> Option<String> {
+    if ms <= 0 {
+        return None;
+    }
+    let z = ms / 1000 / 86_400 + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    Some((yoe + era * 400).to_string())
 }
 
 // ---------------------------------------------------------------- 脚本网络桥
@@ -1023,10 +1049,13 @@ pub struct DownloadMeta {
     pub title: Option<String>,
     pub artist: Option<String>,
     pub album: Option<String>,
+    pub year: Option<String>,
     /// 搜索结果登记的封面代理 token（`cover://online/{token}` 同源），Rust 侧取图写嵌入封面
     pub cover_token: Option<String>,
-    /// 歌词文本（标准 LRC），写入 USLT/LYRICS 标签
+    /// 内置歌词（行级 LRC），写入 USLT/LYRICS 标签
     pub lyric: Option<String>,
+    /// 外置逐字歌词（含罗马音/译文副行的多时间标签 LRC），落盘为同名 .lrc 文件
+    pub external_lrc: Option<String>,
 }
 
 const TAG_COVER_CAP: u64 = 8 * 1024 * 1024;
@@ -1072,6 +1101,18 @@ fn fetch_cover_bytes(token: &str) -> Option<(Vec<u8>, lofty::picture::MimeType)>
 /// 自动选 ID3v2 / Vorbis Comment / MP4 ilst）。失败只记日志：文件本身已
 /// 下载成功，标签缺失不应让整个下载报错。
 fn write_download_tags(dest: &Path, meta: &DownloadMeta) {
+    // 外置歌词 sidecar 与标签写入相互独立（标签失败不影响 .lrc 落盘）
+    if let Some(lrc) = meta
+        .external_lrc
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        let sidecar = dest.with_extension("lrc");
+        match std::fs::write(&sidecar, lrc) {
+            Ok(()) => log::info!("外置歌词已写入: {}", sidecar.display()),
+            Err(e) => log::warn!("写入外置歌词失败 {}: {e}", sidecar.display()),
+        }
+    }
     if let Err(e) = write_download_tags_inner(dest, meta) {
         log::warn!("写入音频标签失败 {}: {e}", dest.display());
     } else {
@@ -1097,6 +1138,11 @@ fn write_download_tags_inner(dest: &Path, meta: &DownloadMeta) -> Result<(), Str
             .unwrap_or(false)
         || meta
             .album
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+        || meta
+            .year
             .as_deref()
             .map(|s| !s.trim().is_empty())
             .unwrap_or(false)
@@ -1135,6 +1181,9 @@ fn write_download_tags_inner(dest: &Path, meta: &DownloadMeta) -> Result<(), Str
     }
     if let Some(a) = meta.album.as_deref().filter(|s| !s.trim().is_empty()) {
         tag.set_album(a.to_string());
+    }
+    if let Some(y) = meta.year.as_deref().filter(|s| s.parse::<i32>().is_ok()) {
+        tag.insert(TagItem::new(ItemKey::Year, ItemValue::Text(y.to_string())));
     }
     if let Some((bytes, mime)) = meta.cover_token.as_deref().and_then(fetch_cover_bytes) {
         // 文件自带封面时尊重原封面（CDN 直链极少内嵌封面，多数为空）
@@ -1604,6 +1653,17 @@ const a = 1"#;
 
 
 
+
+    #[test]
+    fn year_from_unix_ms_works() {
+        // 2018-08-17 ≈ 1534464000000ms；1970-01-01 00:00:00.000 = 1970
+        assert_eq!(year_from_unix_ms(1534464000000), Some("2018".to_string()));
+        assert_eq!(year_from_unix_ms(0), None);
+        assert_eq!(year_from_unix_ms(-5), None);
+        // 2005-11-01 ≈ 1130803200000
+        assert_eq!(year_from_unix_ms(1130803200000), Some("2005".to_string()));
+    }
+
     #[test]
     fn download_tags_written_to_wav() {
         use lofty::file::TaggedFileExt;
@@ -1635,8 +1695,10 @@ const a = 1"#;
             title: Some("测试标题".into()),
             artist: Some("测试艺人".into()),
             album: Some("测试专辑".into()),
+            year: Some("2018".into()),
             cover_token: None,
             lyric: Some("[00:01.00]测试歌词".into()),
+            external_lrc: None,
         };
         write_download_tags_inner(&path, &meta).expect("WAV 标签写入应成功");
 
@@ -1655,7 +1717,7 @@ const a = 1"#;
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("tag_empty.wav");
         std::fs::write(&path, b"RIFFnotreally").unwrap();
-        let meta = DownloadMeta { title: None, artist: None, album: None, cover_token: None, lyric: None };
+        let meta = DownloadMeta { title: None, artist: None, album: None, year: None, cover_token: None, lyric: None, external_lrc: None };
         // 全空 meta：直接返回 Ok，不碰文件（文件内容无效也不会报错）
         write_download_tags_inner(&path, &meta).expect("空 meta 应直接跳过");
     }

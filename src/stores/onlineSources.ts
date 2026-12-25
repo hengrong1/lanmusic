@@ -52,6 +52,28 @@ export const useOnlineSourcesStore = defineStore('onlineSources', () => {
   const coverTokens = new Map<string, string>()
 
   const enabledScripts = computed(() => scripts.value.filter((s) => s.enabled))
+
+  // ---- 下载偏好（app_settings KV 持久化）----
+  /** 下载目录：空 = 未设置（保存对话框用系统记忆）；有值 = 保存对话框预填该目录 */
+  const downloadDir = ref('')
+  /** 勾选后：下载不再弹保存对话框，直接落到 downloadDir */
+  const downloadUseDefault = ref(false)
+
+  async function loadDownloadPrefs() {
+    downloadDir.value = (await api.getSetting('lm.onlineDownloadDir').catch(() => null)) ?? ''
+    downloadUseDefault.value = (await api.getSetting('lm.onlineDownloadToDefault').catch(() => null)) === '1'
+  }
+
+  async function setDownloadDir(dir: string) {
+    downloadDir.value = dir
+    await api.setSetting('lm.onlineDownloadDir', dir).catch(() => {})
+  }
+
+  async function setDownloadUseDefault(on: boolean) {
+    downloadUseDefault.value = on
+    await api.setSetting('lm.onlineDownloadToDefault', on ? '1' : '0').catch(() => {})
+  }
+
   /** 至少有一个脚本就绪且带可用源 */
   const hasReadySource = computed(() =>
     [...sourcesByScript.entries()].some(([id, sources]) => {
@@ -229,6 +251,7 @@ export const useOnlineSourcesStore = defineStore('onlineSources', () => {
       }
     })
     await reload()
+    await loadDownloadPrefs()
   }
 
   // ---------- 解析 ----------
@@ -429,9 +452,14 @@ export const useOnlineSourcesStore = defineStore('onlineSources', () => {
     resolveMusicUrl,
     resolveLyric,
     trackSrc,
+    downloadDir,
+    downloadUseDefault,
+    setDownloadDir,
+    setDownloadUseDefault,
     coverToken,
     coverSrc,
     downloadFile,
+    extFromUrl,
     releaseToken,
     pickQuality,
     SUPPORT_QUALITYS,

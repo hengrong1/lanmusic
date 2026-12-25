@@ -363,3 +363,119 @@ export function parseWordLrc(raw: string): QrcLine[] | null {
   }
   return out
 }
+// ---------------------------------------------------------------- 下载歌词文件构造
+//
+// 下载完成后需要生成两种歌词文本：
+// - 内置歌词（写入音频标签）：只要行级 `[mm:ss.mmm]整行`（kg 的 KRC 转出的
+//   多标签逐字格式要降为行级——标签里的逐字时间轴没有播放器消费）；
+// - 外置 .lrc sidecar：保留逐字时间轴，并把罗马音（逐字）/译文（行级）作为
+//   同起点副行写入——本应用读回 .lrc 时 parseWordLrc + foldQrcSubLines 能
+//   原样还原逐字高亮与音译/译文副行。
+
+/** 毫秒 → `[mm:ss.mmm]` 标签 */
+function fmtTagMs(ms: number): string {
+  const m = Math.floor(ms / 60_000)
+  const s = Math.floor((ms % 60_000) / 1000)
+  const mmm = Math.floor(ms % 1000)
+  return `[${m}:${String(s).padStart(2, '0')}.${String(mmm).padStart(3, '0')}]`
+}
+
+/** 把多标签逐字 LRC（kg KRC 转出的格式）降为行级 LRC；非逐字文本原样返回 */
+export function wordLrcToLineLrc(text: string): string {
+  const word = parseWordLrc(text)
+  if (!word?.length) return text
+  return (
+    word
+      .filter((l) => l.text.trim())
+      .map((l) => `${fmtTagMs(l.startTime)}${l.text.trim()}`)
+      .join('\n') + '\n'
+  )
+}
+
+/** 子歌词文本 → 起点(ms) → 整行文本：逐字格式优先，退行级 */
+function subTimeTextMap(text?: string | null): Map<number, string> {
+  const map = new Map<number, string>()
+  if (!text) return map
+  const word = parseWordLrc(text)
+  if (word?.length) {
+    for (const l of word) {
+      const t = l.text.trim()
+      if (t && !map.has(l.startTime)) map.set(l.startTime, t)
+    }
+    return map
+  }
+  const { lines, synced } = parseLrc(text)
+  if (synced) {
+    for (const l of lines) {
+      const t = l.text.trim()
+      if (t) map.set(Math.round(l.time * 1000), t)
+    }
+  }
+  return map
+}
+
+/** 逐字行 → 多标签 LRC 行：`[行起]词[词起]词...[行尾]` */
+function emitWordLine(l: QrcLine): string {
+  let s = fmtTagMs(l.startTime)
+  l.words.forEach((w, i) => {
+    if (i > 0) s += fmtTagMs(w.startTime)
+    s += w.word
+  })
+  if (l.endTime && l.endTime > l.startTime) s += fmtTagMs(l.endTime)
+  return s
+}
+
+/** 组装外置 .lrc 内容：主歌词保留逐字（有则），罗马音/译文作为同起点副行。
+ *  行级主歌词（kw/wy）只并入译文副行——行级解析的折叠逻辑无法区分拉丁罗马音，
+ *  写进去会被当成独立歌词行。无法解析时原样返回主文本。 */
+export function composeExternalLrc(
+  main: string,
+  subs?: { trans?: string | null; roma?: string | null },
+): string {
+  if (!main?.trim()) return ''
+  const TOL = 1500
+  const word = parseWordLrc(main)
+  if (word?.length) {
+    // 罗马音保留逐字时间轴（kg KRC 罗马音即逐字格式）；译文走行级文本映射
+    const romaLines = subs?.roma ? parseWordLrc(subs.roma) ?? [] : []
+    const transMap = subTimeTextMap(subs?.trans)
+    const out: string[] = []
+    let transCursor = 0
+    const transEntries = [...transMap.entries()].sort((a, b) => a[0] - b[0])
+    for (const line of word) {
+      if (!line.text.trim()) continue
+      const roma = romaLines.find((r) => r.text.trim() && Math.abs(r.startTime - line.startTime) <= TOL)
+      if (roma) out.push(emitWordLine(roma))
+      out.push(emitWordLine(line))
+      // 译文最近邻匹配（单调推进，防止两条主行抢同一条译文）
+      while (transCursor < transEntries.length && transEntries[transCursor][0] < line.startTime - TOL) transCursor++
+      let best: [number, string] | null = null
+      let bestDt = Number.POSITIVE_INFINITY
+      for (let i = transCursor; i < transEntries.length; i++) {
+        const dt = Math.abs(transEntries[i][0] - line.startTime)
+        if (transEntries[i][0] > line.startTime + TOL) break
+        if (dt < bestDt) {
+          bestDt = dt
+          best = transEntries[i]
+        }
+      }
+      if (best) out.push(`${fmtTagMs(best[0])}${best[1]}`)
+    }
+    return out.length ? out.join('\n') + '\n' : main
+  }
+  // 行级主歌词：译文并作同起点副行
+  const { lines, synced } = parseLrc(main)
+  if (synced && lines.length) {
+    const transMap = subTimeTextMap(subs?.trans)
+    const out: string[] = []
+    for (const l of lines) {
+      const ms = Math.round(l.time * 1000)
+      out.push(`${fmtTagMs(ms)}${l.text}`)
+      const entries = [...transMap.entries()].sort((a, b) => Math.abs(a[0] - ms) - Math.abs(b[0] - ms))
+      const hit = entries.find(([t]) => Math.abs(t - ms) <= TOL)
+      if (hit && l.text.trim()) out.push(`${fmtTagMs(hit[0])}${hit[1]}`)
+    }
+    return out.join('\n') + '\n'
+  }
+  return main
+}

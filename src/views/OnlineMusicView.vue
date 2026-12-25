@@ -25,6 +25,7 @@ import { BaseButton, BaseInput, BaseSelect } from '@/components/ui'
 import type { SelectOption } from '@/components/ui'
 import type { OnlineSearchResult, OnlineTrack } from '@/types'
 import { isOnlineTrack } from '@/types'
+import { composeExternalLrc, wordLrcToLineLrc } from '@/utils/lrc'
 
 const { t } = useI18n()
 const player = usePlayerStore()
@@ -198,51 +199,74 @@ const activeIndex = computed(() => {
 // ---- 下载 ----
 const downloading = ref(new Set<string>())
 
-/** 取歌词文本（脚本 lyric → 平台公开接口回退），写进下载文件的标签；失败静默 */
-async function fetchLyricForDownload(r: ResultRow): Promise<string | null> {
+interface LyricBundle {
+  lyric: string | null
+  trans: string | null
+  roma: string | null
+}
+
+/** 取歌词（脚本 lyric → 平台公开接口回退），带翻译/罗马音；失败静默 */
+async function fetchLyricForDownload(r: ResultRow): Promise<LyricBundle> {
   try {
     const s = await online.resolveLyric(r.platform, r.musicInfo)
-    if (s?.lyric) return s.lyric
+    if (s?.lyric) return { lyric: s.lyric, trans: s.tlyric, roma: s.rlyric }
   } catch {
     /* 脚本不支持 */
   }
   try {
     const res = await api.onlineLyric(r.platform, r.songmid)
-    return res?.lyric ?? null
+    if (res?.lyric) return { lyric: res.lyric, trans: res.trans, roma: res.roma }
   } catch {
-    return null
+    /* 接口不可用 */
   }
+  return { lyric: null, trans: null, roma: null }
 }
 
 async function downloadRow(r: ResultRow) {
   const key = `${r.platform}:${r.songmid}`
   if (downloading.value.has(key)) return
   try {
-    const defaultName = `${r.singer || '未知歌手'} - ${r.name}`
-    const path = await saveDialog({
-      defaultPath: `${defaultName}.mp3`,
-      filters: [
-        { name: '音频', extensions: ['mp3', 'flac', 'm4a', 'aac', 'ogg', 'wav'] },
-        { name: '所有文件', extensions: ['*'] },
-      ],
-    })
-    if (!path) return
     downloading.value.add(key)
-    // save 对话框返回完整文件路径：拆成目录 + 文件名交给 Rust
-    const idx = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'))
-    const dir = idx > 0 ? path.slice(0, idx) : path
-    const fileName = idx > 0 ? path.slice(idx + 1) : path
     // 预先解析（复用队列里已解析过的缓存），失败尽早提示；歌词并行取
-    const [{ url }, lyric] = await Promise.all([
+    const [{ url }, lyricBundle] = await Promise.all([
       online.resolveMusicUrl(r.platform, r.musicInfo, quality.value),
       fetchLyricForDownload(r),
     ])
+    // 内置歌词只写行级（kg 逐字格式降级）；外置 .lrc 保留逐字 + 罗马音/译文副行
+    const embeddedLyric = lyricBundle.lyric ? wordLrcToLineLrc(lyricBundle.lyric) : null
+    const externalLrc = lyricBundle.lyric
+      ? composeExternalLrc(lyricBundle.lyric, { trans: lyricBundle.trans, roma: lyricBundle.roma })
+      : null
+    const baseName = `${r.singer || '未知歌手'} - ${r.name}`
+    const ext = online.extFromUrl(url) || 'mp3'
+    // 静默模式：勾选「默认下载到该目录」后不再弹保存对话框
+    let dir: string
+    let fileName: string
+    if (online.downloadUseDefault && online.downloadDir) {
+      dir = online.downloadDir
+      fileName = `${baseName}.${ext}`.replace(/[\\/:*?"<>|]/g, ' ').replace(/\s+/g, ' ').trim()
+    } else {
+      const path = await saveDialog({
+        defaultPath: `${baseName}.${ext}`,
+        filters: [
+          { name: '音频', extensions: ['mp3', 'flac', 'm4a', 'aac', 'ogg', 'wav'] },
+          { name: '所有文件', extensions: ['*'] },
+        ],
+      })
+      if (!path) return
+      // save 对话框返回完整文件路径：拆成目录 + 文件名交给 Rust
+      const idx = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'))
+      dir = idx > 0 ? path.slice(0, idx) : path
+      fileName = idx > 0 ? path.slice(idx + 1) : path
+    }
     const dest = await api.onlineDownload(url, [], dir, fileName, {
       title: r.name,
       artist: r.singer || null,
       album: r.album,
+      year: r.year,
       coverToken: r.coverToken,
-      lyric,
+      lyric: embeddedLyric,
+      externalLrc,
     })
     toast(t('online.downloadDone', { path: dest }), 'info', 'online-download')
   } catch (err) {

@@ -282,8 +282,10 @@ export const api = {  // 来源管理
       title?: string | null
       artist?: string | null
       album?: string | null
+      year?: string | null
       coverToken?: string | null
       lyric?: string | null
+      externalLrc?: string | null
     },
   ) => invoke<string>('online_download', { url, headers, dir, fileName, meta: meta ?? null }),
 }

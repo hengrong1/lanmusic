@@ -412,6 +412,8 @@ export interface OnlineSearchResult {
   /** 远端封面 URL（已登记 token 后经 cover://online/{token} 加载） */
   albumPic: string | null
   durationMs: number | null
+  /** 发行年份（kg/wy 搜索接口给出；kw/tx 无此字段为 null） */
+  year: string | null
   /** 已构造好的洛雪 musicInfo 对象（含各平台兼容别名），原样传给音源脚本 */
   musicInfo: Record<string, unknown>
 }
