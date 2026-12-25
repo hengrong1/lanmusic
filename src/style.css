@@ -49,6 +49,14 @@ html.reduce-motion *::after {
   transition-duration: 0.01ms !important;
   transition-delay: 0ms !important;
 }
+/* 豁免：加载旋转指示器（animate-spin）是「正在加载」的功能性反馈而非装饰动效，
+   减弱动画下冻结它会让用户无法区分「加载中」与「假死」——在线无损转码这类
+   长任务（数秒到十几秒）尤其明显。仓库内所有 animate-spin 均为加载指示器。 */
+html.reduce-motion .animate-spin {
+  animation-duration: 1s !important;
+  animation-delay: 0ms !important;
+  animation-iteration-count: infinite !important;
+}
 html.reduce-motion {
   scroll-behavior: auto !important;
 }
