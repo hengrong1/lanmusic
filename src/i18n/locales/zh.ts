@@ -64,7 +64,7 @@ export default {
     importGo: '下载导入',
     importOr: '或',
     importTextLabel: '粘贴脚本文本导入',
-    importTextPlaceholder: '粘贴洛雪自定义音源脚本的完整文本（/*{'@'}name ... */ 开头）',
+    importTextPlaceholder: '粘贴洛雪自定义音源脚本的完整文本（/*{\'@\'}name ... */ 开头）',
     importTextGo: '导入文本',
     importFile: '选择本地文件…',
     importHint: '脚本在本地沙箱内运行，只会按需发起网络请求；请仅导入可信来源的脚本。应用不内置任何音源。',
