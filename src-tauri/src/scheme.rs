@@ -518,6 +518,12 @@ fn proxy_send(
         .get(CONTENT_RANGE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
+    // 转发上游 Content-Type：WKWebView 的媒体引擎对无扩展名的自定义协议 URL
+    // （music://remote/{token}）完全依赖响应 MIME 选解码器——缺 Content-Type
+    // 会直接 media error code=4（SRC_NOT_SUPPORTED）。实测酷我 CDN 返回
+    // audio/mpeg，不转发就播不出来（2026-12-25）
+    let upstream_content_type: Option<reqwest::header::HeaderValue> =
+        resp.headers().get(CONTENT_TYPE).cloned();
 
     // 最多缓冲 CHUNK 字节，超出部分截断（客户端会继续请求后续 Range）
     let mut resp = resp;
@@ -560,7 +566,32 @@ fn proxy_send(
     if partial {
         builder = builder.header(CONTENT_RANGE, range_value);
     }
+    // Content-Type：优先上游；上游缺失时按音频魔数嗅探（buf 已缓冲，直接看首字节）
+    let content_type = upstream_content_type.unwrap_or_else(|| {
+        let mime = sniff_media_mime(&buf);
+        reqwest::header::HeaderValue::from_static(mime)
+    });
+    builder = builder.header(CONTENT_TYPE, content_type);
     builder.body(buf).unwrap_or_else(|_| server_error())
+}
+
+/// 按魔数嗅探常见音频容器的 MIME（嗅不到回退 octet-stream）
+fn sniff_media_mime(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(&[0x49, 0x44, 0x33])
+        || (bytes.len() > 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0)
+    {
+        "audio/mpeg"
+    } else if bytes.starts_with(b"fLaC") {
+        "audio/flac"
+    } else if bytes.starts_with(b"OggS") {
+        "audio/ogg"
+    } else if bytes.len() > 11 && &bytes[4..8] == b"ftyp" {
+        "audio/mp4"
+    } else if bytes.len() > 11 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WAVE" {
+        "audio/wav"
+    } else {
+        "application/octet-stream"
+    }
 }
 
 fn cover_handle<R: Runtime>(app: AppHandle<R>, req: Request<Vec<u8>>) -> Response<Vec<u8>> {
@@ -874,4 +905,18 @@ fn serve_video<R: Runtime>(
         .map(|s| s.to_ascii_lowercase());
     let mime = mime_of(ext.as_deref());
     serve_file_response(file, mime, size, range)
+}
+
+#[cfg(test)]
+mod sniff_tests {
+    #[test]
+    fn sniffs_common_audio_magic() {
+        assert_eq!(super::sniff_media_mime(b"ID3\x04"), "audio/mpeg");
+        assert_eq!(super::sniff_media_mime(&[0xFF, 0xFB, 0x90, 0x00]), "audio/mpeg");
+        assert_eq!(super::sniff_media_mime(b"fLaC\x00\x00"), "audio/flac");
+        assert_eq!(super::sniff_media_mime(b"OggS\x00\x02"), "audio/ogg");
+        assert_eq!(super::sniff_media_mime(b"\x00\x00\x00\x18ftypM4A "), "audio/mp4");
+        assert_eq!(super::sniff_media_mime(b"RIFFxxxxWAVEfmt "), "audio/wav");
+        assert_eq!(super::sniff_media_mime(b"<html>"), "application/octet-stream");
+    }
 }
