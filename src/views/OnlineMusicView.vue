@@ -259,14 +259,15 @@ async function downloadRow(r: ResultRow) {
       dir = idx > 0 ? path.slice(0, idx) : path
       fileName = idx > 0 ? path.slice(idx + 1) : path
     }
+    // 标签写入项按设置页偏好过滤（标题/歌手/封面始终写入）
     const dest = await api.onlineDownload(url, [], dir, fileName, {
       title: r.name,
       artist: r.singer || null,
-      album: r.album,
-      year: r.year,
+      album: online.tagWriteAlbum ? r.album : null,
+      year: online.tagWriteYear ? r.year : null,
       coverToken: r.coverToken,
-      lyric: embeddedLyric,
-      externalLrc,
+      lyric: online.tagWriteLyric ? embeddedLyric : null,
+      externalLrc: online.tagWriteExternalLrc ? externalLrc : null,
     })
     toast(t('online.downloadDone', { path: dest }), 'info', 'online-download')
   } catch (err) {

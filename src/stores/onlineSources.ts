@@ -74,6 +74,42 @@ export const useOnlineSourcesStore = defineStore('onlineSources', () => {
     await api.setSetting('lm.onlineDownloadToDefault', on ? '1' : '0').catch(() => {})
   }
 
+  // ---- 下载歌曲标签偏好（标题/歌手/封面始终写入，不设开关）----
+  const tagWriteYear = ref(true)
+  const tagWriteAlbum = ref(true)
+  const tagWriteLyric = ref(true)
+  const tagWriteExternalLrc = ref(true)
+
+  const TAG_PREF_KEYS = {
+    year: 'lm.downloadTagYear',
+    album: 'lm.downloadTagAlbum',
+    lyric: 'lm.downloadTagLyric',
+    externalLrc: 'lm.downloadTagExternalLrc',
+  } as const
+  type TagPrefKey = keyof typeof TAG_PREF_KEYS
+
+  async function loadTagPrefs() {
+    const [y, a, l, e] = await Promise.all([
+      api.getSetting(TAG_PREF_KEYS.year).catch(() => null),
+      api.getSetting(TAG_PREF_KEYS.album).catch(() => null),
+      api.getSetting(TAG_PREF_KEYS.lyric).catch(() => null),
+      api.getSetting(TAG_PREF_KEYS.externalLrc).catch(() => null),
+    ])
+    // 默认全开：仅显式存过 '0' 才视为关闭
+    tagWriteYear.value = y !== '0'
+    tagWriteAlbum.value = a !== '0'
+    tagWriteLyric.value = l !== '0'
+    tagWriteExternalLrc.value = e !== '0'
+  }
+
+  async function setTagPref(key: TagPrefKey, on: boolean) {
+    if (key === 'year') tagWriteYear.value = on
+    else if (key === 'album') tagWriteAlbum.value = on
+    else if (key === 'lyric') tagWriteLyric.value = on
+    else tagWriteExternalLrc.value = on
+    await api.setSetting(TAG_PREF_KEYS[key], on ? '1' : '0').catch(() => {})
+  }
+
   /** 至少有一个脚本就绪且带可用源 */
   const hasReadySource = computed(() =>
     [...sourcesByScript.entries()].some(([id, sources]) => {
@@ -252,6 +288,7 @@ export const useOnlineSourcesStore = defineStore('onlineSources', () => {
     })
     await reload()
     await loadDownloadPrefs()
+    await loadTagPrefs()
   }
 
   // ---------- 解析 ----------
@@ -456,6 +493,11 @@ export const useOnlineSourcesStore = defineStore('onlineSources', () => {
     downloadUseDefault,
     setDownloadDir,
     setDownloadUseDefault,
+    tagWriteYear,
+    tagWriteAlbum,
+    tagWriteLyric,
+    tagWriteExternalLrc,
+    setTagPref,
     coverToken,
     coverSrc,
     downloadFile,

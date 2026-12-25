@@ -15,6 +15,7 @@ import { SubtitlesIcon as SubtitlesBold } from '@solar-icons/vue/bold/subtitles'
 import { VerifiedCheckIcon as Check } from '@solar-icons/vue/linear/verified-check'
 import { AddIcon as Plus } from '@solar-icons/vue/linear/add'
 import { FolderOpenIcon as FolderOpen } from '@solar-icons/vue/linear/folder-open'
+import { TagIcon } from '@solar-icons/vue/linear/tag'
 import { GlobeIcon as Globe } from '@solar-icons/vue/linear/globe'
 import { InfoCircleIcon as InfoCircle } from '@solar-icons/vue/linear/info-circle'
 import { GalleryIcon as ImageIcon } from '@solar-icons/vue/linear/gallery'
@@ -229,6 +230,34 @@ async function toggleDownloadUseDefault(on: boolean) {
   }
   await onlineStore.setDownloadUseDefault(on)
 }
+
+/** 下载标签写入项（标题/歌手/封面始终写入，不在此列） */
+const TAG_PREF_ROWS = computed(() => [
+  {
+    key: 'year' as const,
+    label: t('settings.tagYear'),
+    hint: t('settings.tagYearHint'),
+    value: onlineStore.tagWriteYear,
+  },
+  {
+    key: 'album' as const,
+    label: t('settings.tagAlbum'),
+    hint: '',
+    value: onlineStore.tagWriteAlbum,
+  },
+  {
+    key: 'lyric' as const,
+    label: t('settings.tagLyric'),
+    hint: t('settings.tagLyricHint'),
+    value: onlineStore.tagWriteLyric,
+  },
+  {
+    key: 'externalLrc' as const,
+    label: t('settings.tagExternalLrc'),
+    hint: t('settings.tagExternalLrcHint'),
+    value: onlineStore.tagWriteExternalLrc,
+  },
+])
 
 onMounted(() => {
   void onlineStore.init()
@@ -1603,6 +1632,30 @@ const showWebdavLimits = computed(() => showWebdav.value || library.sources.some
                     @update:model-value="toggleDownloadUseDefault"
                   />
                 </div>
+              </div>
+            </section>
+
+            <!-- 下载歌曲标签：哪些标签写入可勾选 -->
+            <section>
+              <div class="rounded-2xl border border-zinc-200 bg-white p-4 shadow-sm dark:border-zinc-800 dark:bg-zinc-900">
+                <div class="flex items-center gap-2.5">
+                  <TagIcon class="h-4 w-4 text-zinc-400" />
+                  <p class="text-sm font-medium text-zinc-800 dark:text-zinc-100">{{ t('settings.downloadTags') }}</p>
+                </div>
+                <div class="mt-2 divide-y divide-zinc-100 dark:divide-zinc-800">
+                  <div v-for="row in TAG_PREF_ROWS" :key="row.key" class="flex items-center gap-3 py-2">
+                    <div class="min-w-0 flex-1">
+                      <p class="text-sm text-zinc-700 dark:text-zinc-200">{{ row.label }}</p>
+                      <p v-if="row.hint" class="mt-0.5 text-xs text-zinc-400">{{ row.hint }}</p>
+                    </div>
+                    <BaseSwitch
+                      :model-value="row.value"
+                      size="sm"
+                      @update:model-value="(on: boolean) => onlineStore.setTagPref(row.key, on)"
+                    />
+                  </div>
+                </div>
+                <p class="mt-1.5 text-[11px] leading-relaxed text-zinc-400">{{ t('settings.downloadTagsAlwaysNote') }}</p>
               </div>
             </section>
 
