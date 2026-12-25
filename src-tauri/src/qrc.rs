@@ -450,6 +450,16 @@ const QQ_KEY1: &[u8; 8] = b"!@#)(NHL";
 const QQ_KEY2: &[u8; 8] = b"123ZXC!@";
 const QQ_KEY3: &[u8; 8] = b"!@#)(*$%";
 
+/// 解密在线接口返回的加密十六进制载荷（QQ GetPlayLyricInfo 的 lyric / trans / roma
+/// 共用同一套 QQ 改版 3DES + zlib；不解析，只还原明文文本，交由调用方决定如何解析）
+pub fn decrypt_hex(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() || !t.len().is_multiple_of(2) || !t.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    decrypt_bytes(&decode_hex(t))
+}
+
 fn decrypt_bytes(data: &[u8]) -> Option<String> {
     decrypt_new_format(data).or_else(|| decrypt_legacy(data))
 }

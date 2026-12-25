@@ -57,12 +57,30 @@ pub fn serve_transcoded<R: Runtime>(
     crate::scheme::serve_file_response(file, "audio/wav", size, range)
 }
 
+/// WAV 文件有效性：有数据（> 44 字节）且文件头是真实 RIFF 头。
+/// 只查 len 会把解码中途失败留下的「44 字节全零占位头 + 部分 PCM」残骸当成
+/// 有效缓存命中——播出来就是一首被截断的歌（播完残骸 ended 自动跳下一首）。
+/// 顺带挡掉并发解码时的 44 字节占位窗口（写完 RIFF 头才算成形）。
+fn wav_file_valid(path: &Path) -> bool {
+    let Ok(meta) = path.metadata() else {
+        return false;
+    };
+    if meta.len() <= 44 {
+        return false;
+    }
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    matches!(f.read_exact(&mut magic), Ok(())) && &magic == b"RIFF"
+}
+
 /// 缓存命中检查（只查不转）：供在线音源代理的后续 Range 分块直接从缓存 WAV 供流，
 /// 避免每块都重新下载源文件
 pub fn cached_wav_path<R: Runtime>(app: &AppHandle<R>, track_id: i64, fingerprint: &str) -> Option<PathBuf> {
     let dir = cache_dir(app)?;
     let out = dir.join(format!("{track_id}-{fingerprint}.wav"));
-    (out.metadata().map(|m| m.len() > 44).unwrap_or(false)).then_some(out)
+    wav_file_valid(&out).then_some(out)
 }
 
 /// 缓存命中检查 + 未命中时解码写入
@@ -79,8 +97,13 @@ fn ensure_wav<R: Runtime>(
         .ok_or_else(|| crate::error::err(crate::error::codes::TRANSCODE_CACHE_DIR))?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let out = dir.join(format!("{track_id}-{fingerprint}.wav"));
-    decode_to_wav(source_bytes, &out)?;
-    Ok(out)
+    // 解码失败清掉半成品：残骸留着会被上面的 RIFF 有效性检查拦住，
+    // 但及时清理能让下一次播放直接重转，不留垃圾
+    decode_to_wav(source_bytes, &out)
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&out);
+        })
+        .map(|_| out)
 }
 
 /// symphonia 要求的内存源：Cursor 不直接实现 MediaSource，包一层
@@ -232,6 +255,31 @@ mod tests {
         assert!(!needs_transcode(Some("mp3")));
         assert!(!needs_transcode(Some("flac")));
         assert!(!needs_transcode(None));
+    }
+
+    #[test]
+    fn wav_file_validity_check() {
+        let dir = std::env::temp_dir().join("lanmusic_wav_validity_test");
+        let _ = std::fs::create_dir_all(&dir);
+        // 不存在 → 无效
+        assert!(!wav_file_valid(&dir.join("missing.wav")));
+        // 过小（44 字节占位头）→ 无效
+        let short = dir.join("short.wav");
+        std::fs::write(&short, [0u8; 44]).unwrap();
+        assert!(!wav_file_valid(&short));
+        // 足够大但头部全零（解码中途失败的残骸）→ 无效
+        let zeros = dir.join("zeros.wav");
+        let mut z = vec![0u8; 44];
+        z.extend_from_slice(&[0xAB; 1000]);
+        std::fs::write(&zeros, &z).unwrap();
+        assert!(!wav_file_valid(&zeros));
+        // 真实 RIFF 头 + 数据 → 有效
+        let good = dir.join("good.wav");
+        let mut g = wav_header(44_100, 2, 1000);
+        g.extend_from_slice(&[0xAB; 1000]);
+        std::fs::write(&good, &g).unwrap();
+        assert!(wav_file_valid(&good));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

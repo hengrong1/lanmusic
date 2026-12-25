@@ -148,6 +148,8 @@ export const api = {  // 来源管理
   // 播放统计与歌词（M2）
   reportPlay: (id: number) => invoke<void>('report_play', { id }),
   getLyrics: (id: number) => invoke<string | null>('get_lyrics', { id }),
+  /** 重新搜索/提取专辑封面（清缓存 + 「无封面」哨兵后重走提取链）；返回是否拿到封面 */
+  refreshCover: (albumId: number) => invoke<boolean>('refresh_cover', { albumId }),
   /** QRC 逐字歌词解析（Rust 侧解密 + 词级毫秒时间轴，见 src-tauri/src/qrc.rs）；非 QRC 返回 null */
   parseQrc: (raw: string) => invoke<QrcLine[] | null>('parse_qrc', { raw }),
   favoriteToggle: (id: number, fav: boolean) => invoke<void>('favorite_toggle', { id, fav }),
@@ -251,9 +253,11 @@ export const api = {  // 来源管理
   /** 按平台取歌词（kw/wy 公开接口 + kg KRC 解密）：主歌词与可选翻译/罗马音（同句起点对齐的标准 LRC），无歌词为 null */
   onlineLyric: (platform: string, songmid: string) =>
     invoke<{ lyric: string | null; trans: string | null; roma: string | null } | null>('online_lyric', { platform, songmid }),
-  /** 登记远程代理目标（播放地址/封面），返回 token（music://remote/{token}、cover://online/{token}） */
-  onlineProxyRegister: (url: string, headers: [string, string][]) =>
-    invoke<string>('online_proxy_register', { url, headers }),
+  /** 登记远程代理目标（播放地址/封面），返回 token（music://remote/{token}、cover://online/{token}）。
+   *  cacheKey：播放直链传曲目身份（resolveMusicUrl 返回的 key），macOS 转码 WAV 缓存按它
+   *  稳定命中——播放 token 每次都换新，缓存键不能含 token，否则同一首歌重复播放重复转码 */
+  onlineProxyRegister: (url: string, headers: [string, string][], cacheKey?: string) =>
+    invoke<string>('online_proxy_register', { url, headers, cacheKey: cacheKey ?? null }),
   onlineProxyRelease: (token: string) => invoke<void>('online_proxy_release', { token }),
   /** 音源脚本网络桥：Worker 内 lx.request 的 HTTP 经此转发（reqwest，跟随 5 跳重定向） */
   onlineProxyHttp: (req: {

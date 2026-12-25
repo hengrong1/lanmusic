@@ -215,11 +215,17 @@ export function useDesktopLyrics() {
   /** 开关桌面歌词浮窗，返回最终状态（Rust 侧确认） */
   async function toggle(): Promise<boolean> {
     const next = !enabled.value
+    // 开启时先乐观置位：新歌词窗加载很快，可能在 IPC 返回前就挂载并发来
+    // lyrics:ready——若此时 enabled 仍为 false，push() 会被守卫吞掉，浮窗要等下一句
+    // 歌词变化才显示内容（表现为点开后空白/占位好几秒）
+    if (next) enabled.value = true
     try {
       const ok = await api.desktopLyricsSet(next)
       enabled.value = ok === true
       // 仅开启失败才提示（关闭成功时后端返回 false，属正常结果）
       if (next && !ok) toast(t('toast.desktopLyricsOpenFailed'), 'error')
+      // 兜底：万一 ready 事件早于上方置位已经错过，成功开启后再主动推一次
+      if (enabled.value) push(deskLines.value)
     } catch (e) {
       toast(t('toast.desktopLyricsFailed', { error: errorText(e) }), 'error')
       enabled.value = false

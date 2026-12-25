@@ -8,9 +8,10 @@ import { npAccentMode } from './useNowPlayingStyle'
 const extracted = ref<AmbientPalette | null>(null)
 let lastAlbumId: number | null | undefined
 
-/** 跟随当前歌曲专辑更新环境色（幂等，切歌时自动失效旧结果） */
-async function setAlbum(id?: number | null) {
-  if (id === lastAlbumId) return
+/** 跟随当前歌曲专辑更新环境色（幂等，切歌时自动失效旧结果）。
+ *  force=true：同一专辑也强制重提（封面重新搜索后主色可能已变） */
+async function setAlbum(id?: number | null, force = false) {
+  if (id === lastAlbumId && !force) return
   lastAlbumId = id
   extracted.value = null
   if (id == null) return

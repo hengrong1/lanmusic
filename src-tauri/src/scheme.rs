@@ -468,9 +468,12 @@ pub(crate) fn proxy_response(
     proxy_response_with_headers(url, client_range, &headers)
 }
 
-/// macOS：在线 FLAC/Ogg 流转码供流。首块嗅探（proxy_send_inner 返回魔数判定），
-/// 命中后标记 token，下载全量 → transcode 解码为 WAV（缓存）→ 按文件 + Range 供流；
-/// 该 token 的后续分块直接读缓存 WAV，不再重复下载源文件。
+/// macOS：在线 FLAC/Ogg 流转码供流。缓存键用曲目身份（cache_key，前端传
+/// 「脚本|平台|歌id|音质」；缺省退回 URL 哈希）——播放 token 每次都会换新，
+/// 绝不能进缓存键，否则同一首歌重复播放永远 miss、每次都重新下载转码。
+/// 首次播放：首块嗅探（proxy_send_inner 返回魔数判定）→ 标记 token → 全量下载
+/// → transcode 解码为 WAV（按曲目身份缓存）→ 按文件 + Range 供流；
+/// 再次播放/后续分块：入口直查缓存命中即供流，不再嗅探与下载。
 #[cfg(target_os = "macos")]
 fn serve_remote_macos<R: Runtime>(
     app: &AppHandle<R>,
@@ -478,19 +481,19 @@ fn serve_remote_macos<R: Runtime>(
     token: &str,
     range: Option<&str>,
 ) -> Response<Vec<u8>> {
-    let key = transcode_key(token);
-    let fingerprint = token;
-    if crate::online::proxy_transcode_marked(token) {
-        // 转码缓存已存在：直接按 Range 供流
-        if let Some(wav) = crate::transcode::cached_wav_path(app, key, fingerprint) {
-            if let Ok(file) = std::fs::File::open(&wav) {
-                let size = file.metadata().map(|m| m.len()).unwrap_or(0);
-                return serve_file_response(file, "audio/wav", size, range);
-            }
+    let (key, fingerprint) = transcode_cache_key(target);
+    // 转码缓存命中：直接按 Range 供流。同一首歌再次播放（新 token、无标记）走这里，
+    // 跳过首块嗅探、全量下载与解码，秒开
+    if let Some(wav) = crate::transcode::cached_wav_path(app, key, &fingerprint) {
+        if let Ok(file) = std::fs::File::open(&wav) {
+            let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+            return serve_file_response(file, "audio/wav", size, range);
         }
-        // 缓存丢失（极少，会话内 token 失效/被清理）：重新全量下载并转码
+    }
+    if crate::online::proxy_transcode_marked(token) {
+        // 标记过但缓存文件丢失（极少数：会话内被清理）：重新全量下载并转码
         return match crate::online::fetch_remote_full(&target.url, &target.headers) {
-            Ok(bytes) => crate::transcode::serve_transcoded(app, key, fingerprint, &bytes, range),
+            Ok(bytes) => crate::transcode::serve_transcoded(app, key, &fingerprint, &bytes, range),
             Err(_) => bad_gateway(),
         };
     }
@@ -505,7 +508,7 @@ fn serve_remote_macos<R: Runtime>(
         let t0 = std::time::Instant::now();
         return match crate::online::fetch_remote_full(&target.url, &target.headers) {
             Ok(full) => {
-                let resp = crate::transcode::serve_transcoded(app, key, fingerprint, &full, range);
+                let resp = crate::transcode::serve_transcoded(app, key, &fingerprint, &full, range);
                 let _ = app.emit(
                     crate::online::TRANSCODE_EVENT,
                     serde_json::json!({ "phase": "done", "ms": t0.elapsed().as_millis() }),
@@ -522,12 +525,16 @@ fn serve_remote_macos<R: Runtime>(
     resp
 }
 
-/// token（24 位十六进制）→ 转码缓存键（取前 16 位十六进制转 i64）
+/// 代理目标 → 转码缓存键 (track_id, fingerprint)：
+/// 优先曲目身份键（cache_key），缺省退回 URL；各自经 DefaultHasher 哈希。
+/// 哈希仅会话内稳定即可——WAV 缓存本来就只存活一个会话（启动时清空）。
 #[cfg(target_os = "macos")]
-fn transcode_key(token: &str) -> i64 {
-    u64::from_str_radix(&token[..16], 16)
-        .map(|v| v as i64)
-        .unwrap_or(0)
+fn transcode_cache_key(target: &crate::online::ProxyTarget) -> (i64, String) {
+    let src = target.cache_key.as_deref().unwrap_or(&target.url);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hasher::write(&mut hasher, src.as_bytes());
+    let h = std::hash::Hasher::finish(&hasher);
+    (h as i64, format!("{h:016x}"))
 }
 
 /// 构造代理上游请求（统一 Range 封顶与附带头）
@@ -836,6 +843,35 @@ mod tests {
         assert_eq!(parse_id(&req("music://track/abc"), "track"), None);
         assert_eq!(parse_id(&req("music://other/498"), "track"), None);
         assert_eq!(parse_id(&req("music://track/"), "track"), None);
+    }
+
+    /// 在线转码缓存键：同一首歌重复播放（换签名直链 + 换 token）必须命中同一键
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn remote_transcode_cache_key_is_song_stable() {
+        let key_of = |url: &str, ck: Option<&str>| {
+            let token = crate::online::register_proxy_target(
+                url.to_string(),
+                vec![],
+                ck.map(str::to_string),
+            )
+            .unwrap();
+            let target = crate::online::proxy_target(&token).unwrap();
+            crate::scheme::transcode_cache_key(&target)
+        };
+        // 曲目身份相同、URL/token 不同（8 分钟 URL 缓存过期后脚本返回新签名直链）→ 键不变
+        let a = key_of("https://cdn.example.com/a.flac?sign=1", Some("s1|kw|123|flac"));
+        let b = key_of("https://cdn.example.com/a.flac?sign=2", Some("s1|kw|123|flac"));
+        assert_eq!(a, b);
+        // 未传 cache_key：退回按 URL——不同 URL 不同键
+        let c = key_of("https://cdn.example.com/x.flac", None);
+        let d = key_of("https://cdn.example.com/y.flac", None);
+        assert_ne!(c, d);
+        // 键格式：i64 + 16 位十六进制指纹，同名规则与 cached_wav_path 一致
+        let (id, fp) = a;
+        assert_eq!(fp.len(), 16);
+        assert!(fp.chars().all(|ch| ch.is_ascii_hexdigit()));
+        let _ = id;
     }
 }
 

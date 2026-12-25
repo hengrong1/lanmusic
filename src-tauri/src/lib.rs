@@ -322,6 +322,27 @@ pub fn run() {
                 }
             }
 
+            // 一次性升级：封面缓存规格 512 → 1024（播放页 HiDPI 大封面不再发糊）。
+            // 旧缓存图清空后按需重提取（ensure_cover 惰性重建）；`.none` 哨兵保留，
+            // 避免无封面专辑重跑提取（WebDAV 会发网络请求）。
+            let covers_hires: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM app_settings WHERE key = 'covers.hires.v1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .ok();
+            if covers_hires.is_none() {
+                log::info!("执行封面缓存规格升级（covers.hires.v1）：清空旧封面图待按需重提取");
+                covers::purge_cached_images(&covers_dir);
+                if let Err(e) = conn.execute(
+                    "INSERT OR REPLACE INTO app_settings (key, value) VALUES ('covers.hires.v1', '1')",
+                    [],
+                ) {
+                    log::error!("封面升级标志写入失败（下次启动将重复清空封面图）：{e}");
+                }
+            }
+
             app.manage(state::AppState {
                 db: std::sync::Mutex::new(conn),
                 db_path,
@@ -519,6 +540,7 @@ pub fn run() {
             commands::report_play_latency,
             commands::diagnostics_snapshot,
             commands::get_lyrics,
+            commands::refresh_cover,
             commands::parse_qrc,
             commands::frontend_log,
             commands::favorite_toggle,

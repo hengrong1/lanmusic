@@ -32,7 +32,7 @@ import { usePlayerStore } from '@/stores/player'
 import { useNav } from '@/composables/useNav'
 import { useAmbient } from '@/composables/useAmbient'
 import { useSkin, useSkinOpen } from '@/composables/useSkin'
-import { ensureGraph, eqEnabled, normEnabled } from '@/composables/useAudioGraph'
+import { ensureGraph, eqEnabled, normEnabled, hasAudioGraph } from '@/composables/useAudioGraph'
 import { useMediaControls } from '@/composables/useMediaControls'
 import { useNowPlaying } from '@/composables/useNowPlaying'
 import { reduceMotion } from '@/composables/useMotionPrefs'
@@ -109,6 +109,17 @@ watch(
   },
   { immediate: true },
 )
+
+// 预建图提前到「首次用户手势」：FLAC 本地/在线流需要先转码（或先异步解析直链），
+// 从点击播放到真正 playing 事件往往超过瞬态用户激活窗口（约 5s），届时 ensureGraph
+// 会因无手势被推迟到下一次点击——而那时音频已在播放，createMediaElementSource
+// 触发的管线重配会让当前歌曲卡一下没声（表现为点下载按钮 / 进播放页时突然静音）。
+// 手势内先把图建好：此时音频尚未出声，重路由无感知，后续播放直接复用。
+function prewarmGraphOnGesture() {
+  if ((skin.value.on || eqEnabled.value || normEnabled.value) && !hasAudioGraph()) ensureGraph()
+}
+window.addEventListener('pointerdown', prewarmGraphOnGesture)
+window.addEventListener('keydown', prewarmGraphOnGesture)
 
 const queueOpen = ref(false)
 const nowPlaying = ref(false)
@@ -198,9 +209,26 @@ window.addEventListener(
   },
   { passive: true },
 )
-// 鼠标完全离开窗口（移出 document 边界）即启动 5s 计时
+// 鼠标完全离开窗口（移出 document 边界）即启动 5s 计时。
+// ⚠️ 这条是专注模式能否触发的关键兜底：从顶栏/播放条「控制区」移出时，区域内的
+// 移动本来会取消计时（用户悬停按钮时保持控制可见），此后唯一能再启动计时的就是
+// 「离开窗口」信号——WKWebView 对这类边界事件并不可靠（不同边缘/目标下可能丢失，
+// 丢失即表现为「鼠标离开软件后永不进入沉浸式」）。同一语义挂多份兜底，任一到达
+// 都只是重置同一个定时器（armFocusTimer 幂等），无副作用：
+// - document / documentElement 的 mouseleave（不同目标在 WebKit 送达率不同）
+// - mouseout / pointerout 的 relatedTarget === null（pointer 离开文档的标准信号）
 document.addEventListener('mouseleave', () => {
   if (focusActive.value) armFocusTimer()
+})
+document.documentElement.addEventListener('mouseleave', () => {
+  if (focusActive.value) armFocusTimer()
+})
+document.addEventListener('mouseout', (e) => {
+  if (!e.relatedTarget && focusActive.value) armFocusTimer()
+})
+window.addEventListener('pointerout', (e) => {
+  if (e.pointerType !== 'mouse') return
+  if (!e.relatedTarget && focusActive.value) armFocusTimer()
 })
 // 窗口失焦（切到别的窗口）也当作鼠标离开
 window.addEventListener('blur', () => {

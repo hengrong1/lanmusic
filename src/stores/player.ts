@@ -4,7 +4,7 @@ import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import type { OnlineTrack, QrcLine, Track } from '@/types'
 import { isOnlineTrack } from '@/types'
-import { trackStreamUrl } from '@/api/scheme'
+import { bumpCoverVersion, trackStreamUrl } from '@/api/scheme'
 import { api } from '@/api/commands'
 import { useLibraryStore } from '@/stores/library'
 import { useOnlineSourcesStore } from '@/stores/onlineSources'
@@ -27,6 +27,8 @@ import {
   normEnabled,
   setOutputVolume,
   hasAudioGraph,
+  resumeAudioContext,
+  getAnalyser,
 } from '@/composables/useAudioGraph'
 import { analyzeTrackLoudness } from '@/composables/useLoudness'
 import { errorText } from '@/i18n/error'
@@ -271,6 +273,30 @@ export const usePlayerStore = defineStore('player', () => {
     if (t) void loadLyrics(t)
   }
 
+  /** 重新搜索/重载当前曲目歌词（播放页手动操作）：
+   *  在线曲目重走歌词搜索链（kg 内置 KRC → 脚本 lyric → 平台接口），本地曲目重读文件；
+   *  先清空现有歌词展示（重新搜索无结果时不能残留旧歌词）。返回是否拿到歌词 */
+  async function refreshLyrics(): Promise<boolean> {
+    const t = current.value
+    if (!t) return false
+    if (isOnlineTrack(t)) {
+      lyricsLines.value = null
+      lyricsPlain.value = null
+      lyricsWordLines.value = null
+      lyricsUnsupported.value = false
+      await loadOnlineLyrics(t, onlineLoadSeq)
+    } else {
+      await loadLyrics(t)
+    }
+    if (current.value?.id !== t.id) return false
+    return !!(
+      lyricsLines.value?.length ||
+      lyricsWordLines.value?.length ||
+      lyricsPlain.value?.length ||
+      lyricsUnsupported.value
+    )
+  }
+
   /** 读取某曲目的持久化歌词偏移 */
   function readLrcOffset(trackId: number): number {
     const v = Number(localStorage.getItem(`lm.lrcOffset.${trackId}`) ?? 0)
@@ -419,6 +445,8 @@ export const usePlayerStore = defineStore('player', () => {
   let fadeOutKind: 'pause' | 'switch' | null = null
   /** 淡入淡出期间禁止 watch(volume) 直接接管输出音量（避免与逐帧渐变打架） */
   let suppressVolSync = false
+  /** 本曲是否已处理过播放结束（ended 事件与 timeupdate 兜底检测共用，防重复触发） */
+  let endHandled = false
   function cancelFade() {
     if (fadeRaf) clearInterval(fadeRaf)
     fadeRaf = 0
@@ -441,14 +469,15 @@ export const usePlayerStore = defineStore('player', () => {
     const seq = ++fadeSeq
     fadeDir = 'in'
     const from = timelineVolume
-    const to = volume.value
     const start = performance.now()
     suppressVolSync = true
     // 用定时器而非 rAF 驱动：窗口被遮挡/最小化时 rAF 停摆，音量会永远卡在起点（无声播放）
     const step = () => {
       if (fadeSeq !== seq) return
       const t = Math.min(1, (performance.now() - start) / FADE_IN_MS)
-      timelineVolume = from + (to - from) * t
+      // 目标读实时 volume.value：淡入期间用户拖音量条，渐变朝最新目标收拢
+      // （旧实现用开始时快照的 to，用户中途调的音量要等淡入结束才回弹到新值）
+      timelineVolume = from + (volume.value - from) * t
       applyOutput()
       if (t < 1) return
       clearInterval(fadeRaf)
@@ -510,12 +539,52 @@ export const usePlayerStore = defineStore('player', () => {
   // lastPos 落盘节流：timeupdate 约 4Hz，localStorage 是同步 IO，逐次写会在慢盘上
   // 造成主线程毛刺。2s 一次足够（恢复进度误差 ≤2s，且暂停/换曲时都有强制落盘点）
   let lastPosSavedAt = 0
+  // ---- 输出链自愈与诊断（见下方 timeupdate 内使用）----
+  /** 数字静默起始时刻（0 = 当前有信号） */
+  let silentSince = 0
+  /** 上次静默诊断落日志的时刻（同一轮故障 30s 内不重复记） */
+  let silenceDiagAt = 0
   audio.addEventListener('timeupdate', () => {
     position.value = audio.currentTime
     const now = performance.now()
     if (audio.currentTime > 0 && now - lastPosSavedAt >= 2000) {
       lastPosSavedAt = now
       localStorage.setItem(LS.lastPos, String(audio.currentTime))
+    }
+    // 输出链自愈：图接管后真实音量在 inputGain（timelineVolume 承载）。若被异常路径
+    // 钳在 0，而「playing + 无淡变 + 未静音 + 用户音量 > 0」成立，输出必然无声——
+    // 直接恢复到用户音量（正常淡出/暂停路径都会挂起淡变或退出 playing，不会误触发）
+    if (playing.value && fadeRaf === 0 && !muted.value && volume.value > 0.001 && timelineVolume <= 0.001) {
+      timelineVolume = volume.value
+      applyOutput()
+      api.frontendLog('warn', '[player] 音量链路自愈：输出增益为 0，已恢复到用户音量').catch(() => {})
+    }
+    // 数字静默诊断：增益正常（>0.05）但分析器连续 3s 读到全零 PCM = 元素→扬声器链路
+    // 断裂（典型：AudioContext 被关闭后元素仍被其 MediaElementSource 绑死，无法重建，
+    // 只能重启应用）——先落证，给「播放没声音」这类现场留下唯一可远程排查的证据
+    else if (playing.value && fadeRaf === 0 && !muted.value && timelineVolume > 0.05 && hasAudioGraph()) {
+      const an = getAnalyser()
+      if (an) {
+        const buf = new Uint8Array(an.fftSize)
+        an.getByteTimeDomainData(buf)
+        const alive = buf.some((s) => Math.abs(s - 128) > 1)
+        if (!alive) {
+          if (silentSince === 0) silentSince = now
+          else if (now - silentSince > 3000 && now - silenceDiagAt > 30000) {
+            silenceDiagAt = now
+            api
+              .frontendLog(
+                'error',
+                `[player] 输出链静默：增益 ${timelineVolume.toFixed(2)} 但分析器连续 3s 无信号（AudioContext 可能已失效，重启应用可恢复）`,
+              )
+              .catch(() => {})
+          }
+        } else {
+          silentSince = 0
+        }
+      }
+    } else {
+      silentSince = 0
     }
     // 收听心跳：timeupdate 仅在播放推进时派发（暂停/缓冲不触发，天然不计）；
     // delta 用墙钟差并钳制 5s，防后台节流/睡眠唤醒后一次补算出巨大时长
@@ -525,15 +594,23 @@ export const usePlayerStore = defineStore('player', () => {
       flushListen()
     }
     lastListenTick = performance.now()
+    // 播完兜底：WKWebView 接 Web Audio（createMediaElementSource）后，曲尾的
+    // ended / pause 事件在部分版本可能不派发或明显滞后，只有 timeupdate 会带着
+    // audio.ended=true 到一次——不处理就会停在「播放中」、进度停在曲尾不动
+    if (audio.ended) handleTrackEnd()
   })
   audio.addEventListener('durationchange', () => {
     if (Number.isFinite(audio.duration)) duration.value = audio.duration
   })
   audio.addEventListener('playing', () => {
     playing.value = true
+    endHandled = false // 新曲开始 / 单曲重播：解除结束处理锁
     buffering.value = false
     onlineSrcLoading.value = false
     errorStreak = 0
+    // 上下文可能在暂停期间被系统中断（WebKit interrupted 态）：出声瞬间拉起一次，
+    // 失败（无手势）也无害——armGesture 会在下次点击再试
+    resumeAudioContext()
     // 播放启动延迟：从 requestPlay 到真正出声（每次加载只报一次，恢复播放不报）
     if (playStartTick > 0) {
       const ms = Math.round(performance.now() - playStartTick)
@@ -553,22 +630,7 @@ export const usePlayerStore = defineStore('player', () => {
   audio.addEventListener('canplay', () => {
     buffering.value = false
   })
-  audio.addEventListener('ended', () => {
-    // 手动切歌的淡出正在进行（fadeOut 的 600ms 窗口内旧曲自然播完）：
-    // 以用户的手动选择为准，自动推进作废，否则会取消掉用户刚点的歌
-    if (fadeRaf !== 0) return
-    // 睡眠定时器「播完当前曲」：到此为止，不自动切下一首
-    if (consumeSleepStop()) {
-      audio.pause()
-      return
-    }
-    if (mode.value === 'one') {
-      audio.currentTime = 0
-      void audio.play().catch(() => {})
-    } else {
-      next()
-    }
-  })
+  audio.addEventListener('ended', handleTrackEnd)
   audio.addEventListener('error', () => {
     if (!current.value) return
     // 媒体错误观测：code 1=加载中止 2=网络错误 3=解码错误 4=源不支持；
@@ -707,22 +769,34 @@ export const usePlayerStore = defineStore('player', () => {
   /** 当前在线曲目的代理 token：换源成功后释放上一条，防 Rust 注册表无限增长 */
   let lastOnlineToken: string | null = null
 
-  /** 在线曲目歌词：先尝试音源脚本 lyric 动作，失败则走平台公开歌词接口
-   *  （kw/wy 已接入；kg/tx 暂无）。都拿不到则静默无歌词 */
+  /** 在线曲目歌词：
+   *  - kg（KRC）/ tx（QRC）：内置逐字歌词优先（含译文/罗马音，严格优于脚本的行级），拿不到再回脚本；
+   *  - 其余平台（kw/wy）：先脚本 lyric 动作，失败再走平台公开接口（行级 LRC）。都拿不到则静默无歌词 */
   async function loadOnlineLyrics(t: OnlineTrack, seq: number) {
     lyricsLoading.value = true
     try {
       const online = useOnlineSourcesStore()
       let raw: string | null | undefined
       let subs: { trans?: string | null; roma?: string | null } | undefined
-      // ① 音源脚本 lyric 动作（协议带 tlyric 翻译 / rlyric 罗马音，脚本实现才有值）
-      const scriptRes = await online.resolveLyric(t.platform, t.musicInfo).catch(() => null)
-      if (seq !== onlineLoadSeq || current.value?.id !== t.id) return
-      if (scriptRes?.lyric) {
-        raw = scriptRes.lyric
-        subs = { trans: scriptRes.tlyric, roma: scriptRes.rlyric }
+      // ① 内置逐字歌词优先（kg KRC / tx QRC）：脚本歌词普遍只有行级，会遮蔽逐字效果
+      if (t.platform === 'kg' || t.platform === 'tx') {
+        const res = await api.onlineLyric(t.platform, t.songmid).catch(() => null)
+        if (seq !== onlineLoadSeq || current.value?.id !== t.id) return
+        if (res?.lyric) {
+          raw = res.lyric
+          subs = { trans: res.trans, roma: res.roma }
+        }
       }
-      // ② 回退平台公开接口（kw/wy 行级 + kg KRC 逐字，Rust 侧已解析出翻译/罗马音）
+      // ② 音源脚本 lyric 动作（协议带 tlyric 翻译 / rlyric 罗马音，脚本实现才有值）
+      if (!raw) {
+        const scriptRes = await online.resolveLyric(t.platform, t.musicInfo).catch(() => null)
+        if (seq !== onlineLoadSeq || current.value?.id !== t.id) return
+        if (scriptRes?.lyric) {
+          raw = scriptRes.lyric
+          subs = { trans: scriptRes.tlyric, roma: scriptRes.rlyric }
+        }
+      }
+      // ③ 回退平台公开接口（kw/wy 行级 + kg KRC / tx QRC 逐字，Rust 侧已解析出翻译/罗马音）
       if (!raw) {
         const res = await api.onlineLyric(t.platform, t.songmid).catch(() => null)
         if (seq !== onlineLoadSeq || current.value?.id !== t.id) return
@@ -738,6 +812,35 @@ export const usePlayerStore = defineStore('player', () => {
     }
   }
 
+  /** 重新搜索当前曲目封面（播放页手动操作）。返回是否拿到了封面：
+   *  - 在线曲目：重登记封面 token（换 token = 换 URL，强制绕过 WebView 图片缓存重拉）；
+   *    歌曲未带封面 URL 时按「歌名 歌手」在所属平台重搜一次取首条有图结果
+   *  - 本地/WebDAV：清专辑封面缓存与「无封面」哨兵后重走提取链（Rust refresh_cover），
+   *    成功后 bump 封面 URL 版本号让各处封面图即时刷新 */
+  async function refreshCover(): Promise<boolean> {
+    const t = current.value
+    if (!t) return false
+    if (isOnlineTrack(t)) {
+      let pic = t.albumPic ?? null
+      if (!pic) {
+        const kw = [t.title, t.artist].filter(Boolean).join(' ').trim()
+        if (!kw) return false
+        const res = await api.onlineSearch(kw, [t.platform], 5).catch(() => null)
+        pic = res?.results.find((r) => r.albumPic)?.albumPic ?? null
+        if (!pic) return false
+        t.albumPic = pic
+      }
+      const token = await api.onlineProxyRegister(pic, [])
+      if (current.value?.id !== t.id) return false
+      t.coverToken = token
+      return true
+    }
+    if (t.albumId == null) return false
+    const ok = await api.refreshCover(t.albumId).catch(() => false)
+    if (ok) bumpCoverVersion(t.albumId)
+    return ok
+  }
+
   async function loadOnline(t: OnlineTrack, autoplay = true) {
     // 与库曲目 load 相同的清场，但不接入听歌统计（listenTrackId=0 即不计秒）
     flushListen(true)
@@ -750,8 +853,8 @@ export const usePlayerStore = defineStore('player', () => {
     onlineSrcLoading.value = true
     position.value = 0
     duration.value = t.duration ?? 0
-    // 在线曲目不落库：歌词尝试音源脚本 lyric 动作，失败/超时回退平台公开接口
-    // （kw/wy 行级 + kg KRC 逐字，含翻译/罗马音）；副歌词开关按曲目 id 读取记忆
+    // 在线曲目不落库：歌词按 loadOnlineLyrics 的优先级（kg 内置 KRC 逐字优先，
+    // 其余先脚本 lyric 动作再回退平台公开接口）；副歌词开关按曲目 id 读取记忆
     lyricsLines.value = null
     lyricsPlain.value = null
     lyricsWordLines.value = null
@@ -860,6 +963,76 @@ export const usePlayerStore = defineStore('player', () => {
     })
   }
 
+  /** 音源时长异常检测与提示：QQ 等平台对 VIP 曲目，音源脚本常返回试听片段或
+   *  低质回退——资源比搜索元数据的完整时长短很多。资源是真播完了（ended 触发
+   *  自动跳下一首），但用户看到的是「歌没播完就跳」——把原因讲清楚，不再无声跳。
+   *  每首曲只提示一次（单曲循环重播不重复轰炸）。 */
+  let shortSourceWarnedKey: string | null = null
+  function warnShortSource() {
+    const cur = current.value
+    if (!cur || !isOnlineTrack(cur)) return
+    const actual = audio.duration
+    const expected = cur.duration
+    if (!Number.isFinite(actual) || actual <= 0 || !expected || expected <= 0) return
+    // 5s 容差：元数据按秒取整、现场版/广播剪辑等合法差异不算
+    if (actual >= expected - 5) return
+    const key = `${cur.platform}/${cur.songmid}`
+    if (shortSourceWarnedKey === key) return
+    shortSourceWarnedKey = key
+    const fmt = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s) % 60).padStart(2, '0')}`
+    api
+      .frontendLog(
+        'warn',
+        `[player] 音源时长异常 ${key}: 实际 ${fmt(actual)} / 预期 ${fmt(expected)}（试听片段或低质回退）`,
+      )
+      .catch(() => {})
+    toast(
+      tr('online.shortSource', { title: cur.title, actual: fmt(actual), expected: fmt(expected) }),
+      'error',
+      `short-source:${key}`,
+    )
+  }
+
+  /** 播放结束统一入口（ended 事件 + timeupdate 的 audio.ended 兜底共用）：
+   *  - 手动切歌的淡出正在进行（fadeOut 的 600ms 窗口内旧曲自然播完）：以用户选择为准，
+   *    自动推进作废，否则会取消掉用户刚点的歌；
+   *  - 睡眠定时器「播完当前曲」：停在暂停态、进度归零；
+   *  - 单曲循环：回到开头重播（play 被拒则按结束收尾，不留在假「播放中」态）；
+   *  - 其余：next()（队列末尾由 next 决定循环或停在暂停态）。 */
+  function handleTrackEnd() {
+    if (fadeRaf !== 0) return
+    if (endHandled) return
+    endHandled = true
+    warnShortSource()
+    if (consumeSleepStop()) {
+      finishPlayback()
+      return
+    }
+    if (mode.value === 'one') {
+      audio.currentTime = 0
+      position.value = 0
+      void audio.play().catch(() => finishPlayback())
+    } else {
+      next()
+    }
+  }
+
+  /** 播放自然结束（或停在队列末尾）后的收尾：退出播放态、进度归零到暂停态。
+   *  自然播完（ended）时 audio.paused 已为 true，调用 pause() 不会触发 pause 事件，
+   *  必须显式把 playing 置 false，否则按钮仍显示「暂停」且进度停在末尾 */
+  function finishPlayback() {
+    cancelFade()
+    cancelCanplayRetry()
+    audio.pause()
+    audio.currentTime = 0
+    timelineVolume = 0
+    applyOutput()
+    position.value = 0
+    playing.value = false
+    localStorage.setItem(LS.lastPos, '0')
+    flushListen(true)
+  }
+
   function next(fromError = false) {
     const n = queue.value.length
     if (!n) return
@@ -874,10 +1047,10 @@ export const usePlayerStore = defineStore('player', () => {
       if (mode.value === 'loop') {
         playAt(0, fromError)
       } else if (!fromError) {
-        fadeOut(() => {
-          audio.pause()
-          position.value = 0
-        })
+        // 队列最后一首播完（或手动在最后一首点下一曲）：回到暂停态、进度归零。
+        // 不能只 audio.pause()：自然播完时 audio.paused 已是 true，pause 事件不会
+        // 补发，playing 会停留在 true（UI 仍显示暂停图标、进度停在曲尾）
+        finishPlayback()
       }
     } else {
       playAt(i, fromError)
@@ -1021,7 +1194,9 @@ export const usePlayerStore = defineStore('player', () => {
 
   // ---------- 持久化 ----------
   watch(volume, (v) => {
-    if (!suppressVolSync) {
+    // 只有淡变确实在跑（fadeRaf 非 0）时才交给淡变接管输出；否则立即应用——
+    // 防止 suppressVolSync 因任何意外残留 true 时把音量条永久变成「拖了没反应」
+    if (!suppressVolSync || fadeRaf === 0) {
       timelineVolume = v
       applyOutput()
     }
@@ -1273,6 +1448,8 @@ export const usePlayerStore = defineStore('player', () => {
     hasLyricTranslation,
     toggleLyricTranslation,
     reloadLyrics,
+    refreshLyrics,
+    refreshCover,
     activeLyricIndex,
     playList,
     playAt,

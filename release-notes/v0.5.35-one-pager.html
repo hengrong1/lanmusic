@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>LanMusic v0.5.35 变更说明</title>
+<style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body { background: #e9e9ec; color: #18181b; font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; display: flex; justify-content: center; }
+.page { width: 210mm; height: 297mm; margin: 24px 0; padding: 13mm 15mm 11mm; background: #fff; box-shadow: 0 12px 32px rgba(0,0,0,.14); display: flex; flex-direction: column; overflow: hidden; }
+header { display: flex; justify-content: space-between; align-items: flex-start; border-bottom: 1px solid #e4e4e7; padding-bottom: 12px; gap: 14px; }
+.brand { display: flex; align-items: center; gap: 11px; }
+.logo { width: 40px; height: 40px; border-radius: 11px; background: linear-gradient(135deg, #1668dc, #4c9aff); color: #fff; font-weight: 800; font-size: 19px; display: flex; align-items: center; justify-content: center; }
+h1 { font-size: 22px; font-weight: 700; line-height: 1.25; }
+.subtitle { margin-top: 4px; font-size: 11px; color: #71717a; }
+.meta { text-align: right; font-size: 10.5px; line-height: 1.7; color: #71717a; white-space: nowrap; }
+.meta b { color: #18181b; }
+.pill { display: inline-block; padding: 2px 8px; border-radius: 99px; background: #e6f0ff; color: #1668dc; font-weight: 600; font-size: 10px; }
+.summary { display: flex; gap: 8px; margin: 13px 0 4px; }
+.stat { flex: 1; border: 1px solid #e4e4e7; border-radius: 10px; padding: 8px 11px; background: #fafafa; }
+.stat b { display: block; font-size: 17px; line-height: 1.3; }
+.stat span { font-size: 10px; color: #71717a; }
+.blue b { color: #1668dc; }
+.green b { color: #15803d; }
+h2 { font-size: 13px; font-weight: 700; margin: 13px 0 7px; display: flex; align-items: center; gap: 7px; }
+.tag { font-size: 9.5px; padding: 2px 7px; border-radius: 5px; }
+.add { background: #e6f0ff; color: #1668dc; }
+.fix { background: #e9f7ee; color: #15803d; }
+ul { list-style: none; display: grid; gap: 6px; }
+li { border: 1px solid #e4e4e7; border-radius: 10px; padding: 8px 11px; font-size: 11px; line-height: 1.6; color: #3f3f46; }
+.b { margin-bottom: 2px; font-weight: 600; color: #18181b; }
+.cols { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 12px; }
+.box { border: 1px solid #e4e4e7; border-radius: 10px; padding: 9px 11px; background: #fafafa; }
+.box h3 { font-size: 11px; margin-bottom: 4px; }
+.box p { font-size: 10.3px; line-height: 1.6; color: #52525b; }
+footer { margin-top: auto; border-top: 1px solid #e4e4e7; padding-top: 10px; display: flex; justify-content: space-between; font-size: 10px; color: #71717a; }
+@media print { body { background: #fff; } .page { margin: 0; box-shadow: none; } }
+@page { size: A4; margin: 0; }
+
+code { font-family: ui-monospace, Menlo, monospace; font-size: 9.6px; background: #f4f4f5; border: 1px solid #e4e4e7; border-radius: 4px; padding: 0 3px; color: #3f3f46; }
+.sec { margin-bottom: 2px; }
+</style>
+</head>
+<body>
+<main class="page">
+  <header>
+    <div class="brand">
+      <div class="logo">L</div>
+      <div>
+        <h1>LanMusic v0.5.35 变更说明</h1>
+        <div class="subtitle">macOS 窗口与歌词体验升级 · 音频输出修复</div>
+      </div>
+    </div>
+    <div class="meta">
+      <span class="pill">Release</span><br />
+      发布版本 <b>v0.5.35</b><br />
+      发布日期 <b>2026-12-24</b><br />
+      提交 <b>480f1fe</b> · 标签 <b>v0.5.35</b>
+    </div>
+  </header>
+
+  <section class="summary">
+    <div class="stat blue"><b>4</b><span>项新增能力</span></div>
+    <div class="stat green"><b>2</b><span>项问题修复</span></div>
+    <div class="stat"><b>71</b><span>Rust 单元测试通过</span></div>
+  </section>
+
+  <section class="sec"><h2><span class="tag add">新增</span>新增能力</h2><ul><li>macOS 自定义窗口控制：隐藏原生红绿灯，在侧栏头部 / 播放页顶栏 / 引导页左上角自绘 macOS 风格红黄绿圆点（悬停显示 × / − / +，失焦置灰），保留系统窗口圆角、阴影、边缘缩放与双击缩放</li><li>macOS 菜单栏歌词（设置 → 音频，仅 macOS）：可仅显示菜单栏图标，或显示「应用图标 + 当前歌词 + 底部进度条」，歌词宽度支持 135–300px 调节；鼠标移入可切换上一首 / 播放暂停 / 下一首，非控制态左键唤起主窗口、右键弹出托盘菜单</li><li>macOS Touch Bar 歌词：以系统模态方式常驻显示当前歌词，不再被播放时的系统媒体进度条顶掉；支持逐字歌词按进度染色</li><li>逐字歌词同步覆盖菜单栏与 Touch Bar：QRC / A2 / 多标签逐字歌词按词时间轴本地 30fps 插值染色，超宽自动省略号截断；行级歌词保持整行显示</li></ul></section><section class="sec"><h2><span class="tag fix">修复</span>问题修复</h2><ul><li>WebKit 内核下应用内音量调整、静音与淡入淡出无效：接入 Web Audio 共享链路后浏览器会忽略 <code>&lt;audio&gt;</code> 的 <code>volume</code> / <code>muted</code>，现图就绪后改由链路增益节点统一控制用户音量（无图时仍走元素音量），macOS / Linux / Windows 行为一致</li><li>macOS 停用系统 Now Playing：避免播放时系统媒体进度条抢占 Touch Bar 并盖住歌词栏（设置中的「系统正在播放」仅在 Windows 显示）</li></ul></section><section class="sec"><h2><span class="tag add">升级</span>安装与升级</h2><ul><li>Windows 安装版：下载 LanMusic_0.5.35_x64-setup.exe 双击安装，旧版本可直接覆盖升级（用户数据保留）</li><li>便携版：下载压缩包解压即用</li><li>安装包未签名：macOS 首次打开请右键 → 打开（或 <code>xattr -cr /Applications/LanMusic.app</code>）；Windows SmartScreen 提示选择「仍要运行」</li></ul></section>
+
+  <footer>
+    <span>LanMusic — 本地 / WebDAV 音乐播放器</span>
+    <span>release-notes/v0.5.35.md · GitHub Actions 自动构建</span>
+  </footer>
+</main>
+</body>
+</html>

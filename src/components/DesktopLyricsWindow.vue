@@ -17,7 +17,8 @@ import type { QrcWord } from '@/types'
 import { hexToRgba } from '@/utils/color'
 
 // 桌面歌词浮窗：接收主窗口推送的歌词行与配置进行渲染；
-// 整窗透明，按住文字区域可拖动（data-tauri-drag-region）。
+// 整窗透明，按住任何位置（含歌词文字）可拖动（根元素 data-tauri-drag-region="deep"，
+// 点击可交互子元素如控制条按钮仍正常触发；Tauri 2.11 起支持 deep 子树拖动）。
 // 鼠标悬停时在歌词上方浮现控制条（半透明背景）：
 // 上一首 / 播放暂停 / 下一首 · 歌词校准（后退/还原/前进） · 关闭，
 // 指令通过 lyrics:control 事件发回主窗口由播放器执行。
@@ -377,7 +378,7 @@ const innerStyle = (i: number) => {
 </script>
 
 <template>
-  <div class="dl-root" data-tauri-drag-region :style="rootStyle">
+  <div class="dl-root" data-tauri-drag-region="deep" :style="rootStyle">
     <!-- 控制条：悬停浮现，背景与面板同色系（略微加深） -->
     <div class="dl-controls" :style="controlsStyle">
       <button class="dl-btn" v-tooltip="$t('player.prev')" @click="control('prev')"><SkipBack class="h-4 w-4" /></button>
@@ -439,7 +440,6 @@ const innerStyle = (i: number) => {
       :key="i"
       :ref="setLineEl(i)"
       class="dl-line"
-      data-tauri-drag-region
       :style="scroll[i] != null ? { ...row.style, textAlign: 'left' } : row.style"
     >
       <span
@@ -447,7 +447,6 @@ const innerStyle = (i: number) => {
         class="dl-inner"
         :class="{ 'dl-stroke': config.outline }"
         :data-text="row.text"
-        data-tauri-drag-region
         :style="innerStyle(i)"
       >
         <template v-if="row.words">
@@ -473,6 +472,7 @@ const innerStyle = (i: number) => {
   padding: 8px 32px;
   cursor: move;
   user-select: none;
+  -webkit-user-select: none;
   overflow: hidden;
   /* 背景默认隐藏：整窗透明，只有歌词文字（靠描边保证可读）浮在桌面上；
      鼠标悬停浮窗时才淡入设置的背景色（--dl-bg 由根元素行内样式提供，

@@ -96,10 +96,10 @@
 架构与洛雪音乐（LX Music）一致——**搜索是搜索、取链是取链**，应用本身不内置任何音源：
 
 - **在线搜索（内置元数据）**：侧栏「在线音乐」页，关键词并发搜索**酷我 / 酷狗 / QQ / 网易**四家平台的公开搜索接口（与未登录状态在官方页面可见的数据同源），拿回曲目元信息（歌名 / 歌手 / 专辑 / 时长 / 封面）；逐平台独立线程，任一平台失败不影响其余（失败原因单独展示）。咪咕公开搜索接口存在风控暂不接入，其播放地址仍可由脚本解析
-- **音源脚本（洛雪自定义源协议兼容）**：设置 → 音源，支持**在线链接导入 / 粘贴文本 / 本地文件**三种方式，脚本头部注释（`@name/@description/@author/@version/@homepage`）自动解析；脚本列表展示版本、作者、支持的平台与音质，可启停 / 删除 / 从来源链接更新。脚本在前端 **Worker 沙箱**内运行（`src/worker/sourceWorker.ts`）：无 DOM / 存储 / IPC，原生网络 API（fetch/XHR/WebSocket）已移除，只能经 `lx.request` 走 Rust 转发；`globalThis.lx` 兼容洛雪桌面版 API（`EVENT_NAMES` / `on` / `send` / `request` / `utils`：buffer、md5、aesEncrypt/aesDecrypt、rsaEncrypt、randomBytes、zlib inflate/deflate），请求返回值按洛雪 preload 同口径硬校验（http(s)、长度上限、lyric 结构）
-- **播放**：搜索结果一键播放 / 加入队列，走与洛雪相同的 `musicUrl` 解析链路（按平台路由到已就绪的脚本，音质可选 不限 / 128k / 320k / flac / flac24bit，脚本不支持时自动降级到其声明的最高档）；解析出的直链经 Rust 代理（`music://remote/{token}`）转发 Range 流，规避 WebView 跨域，**播放地址不落盘不入库**；在线曲目进统一播放队列（播放条 / 队列面板 / 播放页通用，含封面与歌词；歌词含翻译与罗马音副行（酷狗源为逐字歌词+逐字罗马音——KRC 解密，酷我/网易云为行级 LRC+网易云翻译/罗马音）），但不参与听歌统计、收藏与重启恢复（直链有时效，重启后不可还原）；播放失败停留原地不自动跳歌
+- **音源脚本（洛雪自定义源协议兼容）**：设置 → 音源，支持**在线链接导入 / 粘贴文本 / 本地文件**三种方式，脚本头部注释（`@name/@description/@author/@version/@homepage`）自动解析；脚本列表展示版本、作者、支持的平台与音质，**勾选生效（单选：同时只能生效一个，勾选其它音源自动切换，取消勾选即全部停用）**，可删除 / 从来源链接更新（同一来源链接的新版本原地覆盖，不新增重复条目）。脚本在前端 **Worker 沙箱**内运行（`src/worker/sourceWorker.ts`）：无 DOM / 存储 / IPC，原生网络 API（fetch/XHR/WebSocket）已移除，只能经 `lx.request` 走 Rust 转发；`globalThis.lx` 兼容洛雪桌面版 API（`EVENT_NAMES` / `on` / `send` / `request` / `utils`：buffer、md5、aesEncrypt/aesDecrypt、rsaEncrypt、randomBytes、zlib inflate/deflate），请求返回值按洛雪 preload 同口径硬校验（http(s)、长度上限、lyric 结构）
+- **播放**：搜索结果一键播放 / 加入队列，走与洛雪相同的 `musicUrl` 解析链路（按平台路由到已就绪的脚本，音质可选 不限 / 128k / 320k / flac / flac24bit，脚本不支持时自动降级到其声明的最高档）；解析出的直链经 Rust 代理（`music://remote/{token}`）转发 Range 流，规避 WebView 跨域，**播放地址不落盘不入库**；在线曲目进统一播放队列（播放条 / 队列面板 / 播放页通用，含封面与歌词；歌词含翻译与罗马音副行（酷狗源为逐字歌词+逐字罗马音——KRC 解密，QQ 源为 QRC 逐字歌词（含翻译/罗马音副行，旧接口兜底行级 LRC），酷我/网易云为行级 LRC（网易云另带翻译/罗马音））），但不参与听歌统计、收藏与重启恢复（直链有时效，重启后不可还原）；播放失败停留原地不自动跳歌
 - **下载**：结果行「下载」按钮 → 系统保存对话框 → Rust 流式落盘（`online_download`，进度经 `online:download-progress` 事件，200ms 节流），文件名按「歌手 - 歌名.扩展名」消毒处理；完成后自动写标签（lofty：标题/艺人/专辑/年份 + 搜索结果封面嵌入 + 行级歌词 LRC，按实际格式选 ID3v2 / Vorbis / MP4 ilst，失败不阻塞下载）；设置 → 音源可配置下载目录与「默认下载到该目录」（勾选后静默下载不再弹保存对话框）；有歌词时同时落盘外置 .lrc sidecar（kg 逐字格式含罗马音/译文副行，应用读回自动还原逐字高亮）
-- **安全边界**：脚本装载失败（含初始化超时 30s、`inited` 未发送）会明确标记「失败」并不参与解析；多脚本装载互不影响（Worker 内 promise 链串行加载，独立作用域 + 独立 `lx` 实例）；解析结果按「脚本 | 平台 | 歌曲 | 音质」缓存 8 分钟并去重并发
+- **安全边界**：脚本装载失败（含初始化超时 30s、`inited` 未发送）会明确标记「失败」并不参与解析；每次只装载当前勾选生效的一个脚本（Worker 内 promise 链串行加载，独立作用域 + 独立 `lx` 实例）；解析结果按「脚本 | 平台 | 歌曲 | 音质」缓存 8 分钟并去重并发
 
 ### 支持的格式
 
@@ -289,7 +289,7 @@ src-tauri/                 # Rust 后端
 | 分组 | 命令 |
 |---|---|
 | 来源管理 | `add_local_source(path)` · `list_sources()` · `remove_source(id)` · `rescan_source(id, mode: auto\|full)` · `set_source_fast_import(id, enabled)` · `set_source_scan_subdirs(id, enabled)` · `webdav_add_source(url, username, password, name?)` |
-| 在线音源 | `source_script_list()` · `source_script_import_text(text)` · `source_script_import_url(url)` · `source_script_import_file(path)` · `source_script_get_script(id)` · `source_script_remove(id)` · `source_script_set_enabled(id, enabled)` · `online_search(keyword, platforms, limit?)`（kw/kg/tx/wy 并发，逐平台失败独立返回） · `online_proxy_register(url, headers)` / `online_proxy_release(token)`（远程代理登记，`music://remote/{token}` 与 `cover://online/{token}` 共用） · `online_proxy_http(req)`（脚本网络桥） · `online_lyric(platform, songmid)`（kw/wy 公开接口 + kg KRC 解密，返回主歌词与可选翻译/罗马音） · `online_download(url, headers, dir, file_name, meta?)`（meta 含标题/艺人/专辑/年份/封面 token/行级歌词/外置逐字歌词，下载完成后写音频标签与 .lrc sidecar，失败不阻塞下载） |
+| 在线音源 | `source_script_list()` · `source_script_import_text(text)` · `source_script_import_url(url)` · `source_script_import_file(path)` · `source_script_get_script(id)` · `source_script_remove(id)` · `source_script_set_enabled(id, enabled)` · `online_search(keyword, platforms, limit?)`（kw/kg/tx/wy 并发，逐平台失败独立返回） · `online_proxy_register(url, headers)` / `online_proxy_release(token)`（远程代理登记，`music://remote/{token}` 与 `cover://online/{token}` 共用） · `online_proxy_http(req)`（脚本网络桥） · `online_lyric(platform, songmid)`（kw/wy 公开接口行级 LRC + kg KRC 逐字解密 + tx QRC 逐字解密（musicu 加密载荷），返回主歌词与可选翻译/罗马音） · `online_download(url, headers, dir, file_name, meta?)`（meta 含标题/艺人/专辑/年份/封面 token/行级歌词/外置逐字歌词，下载完成后写音频标签与 .lrc sidecar，失败不阻塞下载） |
 | 曲库查询 | `query_tracks({view, refId, search, sort, page, pageSize, fields, pinyin})` · `query_albums(search, page, pageSize)` · `query_artists(search, page, pageSize)` · `query_folders(parent?)`（某目录下的直接子目录 + 各自曲目数） · `query_tracks_by_folder(folder?)`（某目录下的直属曲目） · `get_track(id)` · `get_tracks_by_ids(ids)` · `get_stream_url(id)` · `library_stats()` · `reveal_track(id)` · `remove_tracks(ids)`（从曲库移除，不删磁盘文件） · `list_removed_tracks()` / `clear_removed_tracks()`（移除记录） · `restore_removed_tracks(ids)`（还原到曲库） |
 | 歌单 | `playlist_list` · `playlist_create(name)` · `playlist_rename(id, name)` · `playlist_delete(id)` · `playlist_get_items(id, sort?)`（sort 同 query_tracks 的文本/时长值，空 = 加入时间倒序） · `playlist_add_tracks(id, trackIds)` · `playlist_remove_track(id, trackId)` · `playlist_remove_tracks(id, trackIds)` · `playlist_set_description(id, description)` · `playlist_cover(id)` · `playlist_reorder(id, trackIds)` |
 | 播放/歌词/喜欢 | `report_play(id)` · `report_listen(trackId, seconds, mode?)`（收听流水，实际秒数 + 播放模式） · `listen_stats_summary()`（汇总/独立数/首末收听） · `listen_top_tracks(kind: track\|artist\|album\|genre, range: week\|month\|all, limit?)` · `listen_daily(days?, granularity?: day\|week\|month)`（收听趋势） · `listen_hourly()` · `listen_heatmap()`（星期×小时） · `listen_streak()`（当前/最长连续天数） · `library_health()`（音乐库体检） · `scan_history_list()`（最近扫描） · `get_lyrics(id)` · `favorite_toggle(id, fav)` · `set_thumbbar_playing(playing)`（Windows 任务栏缩略图按钮图标同步） · `desktop_lyrics_set(enabled)`（桌面歌词浮窗开关） · `list_system_fonts()`（系统字体列表） · `set_prevent_sleep(prevent)`（播放时阻止系统休眠/锁屏） |
@@ -339,7 +339,7 @@ SQLite（WAL 模式，外键开启），建表与列迁移见 `src-tauri/src/db.
 | `lrc_files` | 外挂歌词：`track_id` 主键；`path` 为本地路径（local）或完整 URL（webdav） |
 | `play_history` | 播放历史流水（听歌统计）：`track_id`（级联删除）、`played_at`、`seconds`（实际收听秒数，快进跳过不计）、`mode`（收听时的播放模式） |
 | `scan_history` | 扫描历史（音乐库体检）：`source_id`（级联删除）、`at`、`added` / `updated` / `removed`、`ms` 耗时 |
-| `source_scripts` | 在线音源脚本（洛雪协议，见 `online.rs`）：头部注释解析出的 `name/description/author/version/homepage`、`update_url`（在线导入来源，用于更新）、`script` 原文、`enabled` |
+| `source_scripts` | 在线音源脚本（洛雪协议，见 `online.rs`）：头部注释解析出的 `name/description/author/version/homepage`、`update_url`（在线导入来源，用于更新）、`script` 原文、`enabled`（单选生效：至多一个为 1） |
 | `app_settings` | KV 设置及内部标记（如封面缓存自愈版本号、封面缓存上限 `covers.max_mb`，默认 500） |
 
 ## 前端持久化（localStorage）
@@ -443,7 +443,7 @@ SQLite（WAL 模式，外键开启），建表与列迁移见 `src-tauri/src/db.
 ## 已知取舍
 
 - 局域网共享模式与设备发现不提供（历史实现见 git 记录）
-- 在线音源（`feat/online-sources`）：咪咕暂无搜索（公开接口风控）；歌词：kw/wy 行级 LRC（公开接口）+ kg 逐字歌词（KRC 解密，酷狗新版 16 字节密钥，实现参考 LDDC 项目 GPL-3.0；tx 需要签名暂未接入）；在线曲目不支持收藏与听歌统计，重启后不恢复队列中的在线曲目（直链有时效）；洛雪脚本协议本身只有 `musicUrl/lyric/pic` 三个动作、没有搜索，因此搜索由应用内置的公开接口元数据承担；音质以脚本声明为准（可选「不限」= 脚本声明的最高档起解、内部逐级降级）；部分版权受限歌曲上游可能返回试听片段或无效内容（表现为 6 秒即止/播放失败，属上游源质量，换个结果行即可）；macOS 上 FLAC/Ogg 在线流会先转码为 WAV（首次播放多等几秒，同会话内缓存）；在线导入脚本链接若托管在 GitHub Raw 等被墙域名，需要用户网络环境可达（可改用加速镜像链接）
+- 在线音源（`feat/online-sources`）：咪咕暂无搜索（公开接口风控）；歌词：kw/wy 行级 LRC（公开接口，网易云另带翻译/罗马音）+ kg 逐字歌词（KRC 解密，酷狗新版 16 字节密钥，实现参考 LDDC 项目 GPL-3.0）+ tx 逐字歌词（QRC 解密，musicu GetPlayLyricInfo 的加密载荷，QQ 改版 3DES + zlib，含翻译/罗马音；旧公开接口行级 LRC 兜底）；在线曲目不支持收藏与听歌统计，重启后不恢复队列中的在线曲目（直链有时效）；洛雪脚本协议本身只有 `musicUrl/lyric/pic` 三个动作、没有搜索，因此搜索由应用内置的公开接口元数据承担；音质以脚本声明为准（可选「不限」= 脚本声明的最高档起解、内部逐级降级）；部分版权受限歌曲上游可能返回试听片段或无效内容（表现为 6 秒即止/播放失败，属上游源质量，换个结果行即可）；macOS 上 FLAC/Ogg 在线流会先转码为 WAV（首次播放多等几秒，同会话内缓存）；在线导入脚本链接若托管在 GitHub Raw 等被墙域名，需要用户网络环境可达（可改用加速镜像链接）
 - WebDAV 标签解析基于文件头部 1MB（moov 在尾部的 M4A 可能缺时长）
 - WebDAV 内嵌封面同样只能读文件头部（先探 512KB，不中退到 2MB），封面块超大的文件取不到；有同级 `cover.jpg` 等约定文件时优先用它
 - 歌词为只读展示，不提供编辑器

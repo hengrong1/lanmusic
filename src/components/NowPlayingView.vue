@@ -5,12 +5,17 @@ import { AltArrowDownIcon as ChevronDown } from '@solar-icons/vue/linear/alt-arr
 import { TuningIcon as Tuning } from '@solar-icons/vue/linear/tuning'
 import { FullScreenSquareIcon as Fullscreen } from '@solar-icons/vue/linear/full-screen-square'
 import { QuitFullScreenSquareIcon as ExitFullscreen } from '@solar-icons/vue/linear/quit-full-screen-square'
+import { DocumentTextIcon as LyricsIcon } from '@solar-icons/vue/linear/document-text'
+import { GalleryIcon as CoverIcon } from '@solar-icons/vue/linear/gallery'
+import { RefreshIcon as Spinner } from '@solar-icons/vue/linear/refresh'
 import { usePlayerStore } from '@/stores/player'
 import { useAmbient } from '@/composables/useAmbient'
 import { useNowPlayingStyle } from '@/composables/useNowPlayingStyle'
 import { reduceMotion } from '@/composables/useMotionPrefs'
 import { openSettingsDialog } from '@/composables/useSettingsDialog'
 import { useFullscreen } from '@/composables/useFullscreen'
+import { toast } from '@/composables/useToast'
+import { errorText } from '@/i18n/error'
 import { IS_MAC } from '@/utils/platform'
 import { useI18n } from 'vue-i18n'
 import WindowControls from '@/components/WindowControls.vue'
@@ -50,6 +55,43 @@ function goEqSettings() {
   openSettingsDialog('audio')
 }
 
+/** 重新搜索歌词：在线曲目重走歌词搜索链（kg 内置 KRC 优先），本地曲目重读歌词文件；
+ *  结果用 keyed toast 原地反馈（找到 / 未找到）。歌词加载态由 player.lyricsLoading 驱动 */
+async function researchLyrics() {
+  if (!player.current || player.lyricsLoading) return
+  const ok = await player.refreshLyrics()
+  if (!player.current) return
+  toast(
+    ok ? tr('nowPlaying.lyricsRefreshed') : tr('nowPlaying.lyricsNotFound'),
+    ok ? 'info' : 'error',
+    'np-lyrics-refresh',
+  )
+}
+
+/** 重新搜索封面：在线曲目重拉封面（换 token 破缓存），本地清专辑封面缓存重提取；
+ *  本地成功后同步重提环境色（封面主色可能已变） */
+const coverRefreshing = ref(false)
+async function researchCover() {
+  if (!player.current || coverRefreshing.value) return
+  coverRefreshing.value = true
+  try {
+    const ok = await player.refreshCover()
+    if (player.current) {
+      const albumId = player.current.albumId
+      if (ok && albumId != null) void setAlbum(albumId, true)
+      toast(
+        ok ? tr('nowPlaying.coverRefreshed') : tr('nowPlaying.coverNotFound'),
+        ok ? 'info' : 'error',
+        'np-cover-refresh',
+      )
+    }
+  } catch (e) {
+    toast(errorText(e), 'error', 'np-cover-refresh')
+  } finally {
+    coverRefreshing.value = false
+  }
+}
+
 /** 全屏切换（类似浏览器 F11）：图标随全屏状态在「进入/退出」间切换 */
 const { isFullscreen, toggleFullscreen, exitFullscreen } = useFullscreen()
 // 全屏属于播放页：收起播放页（组件卸载）时一并退出，避免全屏状态残留到其它页面
@@ -83,6 +125,25 @@ const stage = computed(() => (npStyle.value === 'stacked' ? NpStackedLayout : Np
         </button>
       </div>
       <div class="flex h-full items-center gap-1">
+        <!-- 重新搜索歌词 / 封面：手动重试当前曲目的在线歌词与封面 -->
+        <button
+          class="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg text-white/70 transition hover:bg-white/10 hover:text-white disabled:cursor-default disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-white/70"
+          :disabled="!player.current || player.lyricsLoading"
+          v-tooltip="$t('nowPlaying.researchLyrics')"
+          @click="researchLyrics"
+        >
+          <Spinner v-if="player.lyricsLoading" class="h-5 w-5 animate-spin" />
+          <LyricsIcon v-else class="h-5 w-5" />
+        </button>
+        <button
+          class="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg text-white/70 transition hover:bg-white/10 hover:text-white disabled:cursor-default disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-white/70"
+          :disabled="!player.current || coverRefreshing"
+          v-tooltip="$t('nowPlaying.researchCover')"
+          @click="researchCover"
+        >
+          <Spinner v-if="coverRefreshing" class="h-5 w-5 animate-spin" />
+          <CoverIcon v-else class="h-5 w-5" />
+        </button>
         <button
           class="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg text-white/70 transition hover:bg-white/10 hover:text-white"
           v-tooltip="$t('settings.gotoAudio')"

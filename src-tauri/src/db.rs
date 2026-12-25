@@ -337,6 +337,31 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         set_setting(conn, "track_artists_migrated", "1")?;
     }
 
+    // 音源脚本改为单选生效：旧版本允许多个脚本同时 enabled，保留最近更新的那条，
+    // 其余停用（幂等：正常最多只有一条 enabled，后续启动不会触发）
+    let enabled_scripts: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM source_scripts WHERE enabled != 0",
+        [],
+        |r| r.get(0),
+    )?;
+    if enabled_scripts > 1 {
+        if let Ok(keep) = conn.query_row(
+            "SELECT id FROM source_scripts WHERE enabled != 0
+             ORDER BY updated_at DESC, id DESC LIMIT 1",
+            [],
+            |r| r.get::<_, i64>(0),
+        ) {
+            conn.execute(
+                "UPDATE source_scripts SET enabled = 0 WHERE enabled != 0 AND id != ?1",
+                [keep],
+            )?;
+            log::info!(
+                "迁移：音源脚本改为单选生效，保留 #{keep}，停用其余 {} 个",
+                enabled_scripts - 1
+            );
+        }
+    }
+
     // raw_artist（原始艺人标签）上线：没有该值的已解析行需要重新读标签回填，
     // 之后调整艺人分隔符时可直接基于它重拆，无需再读文件（一次性）。
     if get_setting(conn, "raw_artist_migrated").is_none() {

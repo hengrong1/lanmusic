@@ -9,11 +9,16 @@
  * - 脚本的 HTTP 请求经主线程转发给 Rust（online_proxy_http），规避跨域
  *
  * 安全边界：
- * - Worker 内无 DOM / localStorage / Tauri IPC；fetch/XHR/WebSocket 等原生网络
- *   API 在启动时移除，脚本只能经 lx.request 走宿主转发
+ * - Worker 内无 DOM / localStorage / Tauri IPC；fetch/XHR/WebSocket/CacheStorage
+ *   等原生网络 API 在启动时移除，脚本的常规 HTTP 只能经 lx.request 走宿主转发
+ * - 已知缺口：动态 import() 走模块加载通道、eval 走脚本编译通道，均不经过被
+ *   移除的 fetch——恶意脚本理论上可借此加载远程 JS 再执行（新代码仍受上述
+ *   已删 API 约束、无直接触网能力，但可复用 lx.request 桥发任意请求）。彻底
+ *   封死需给 Worker 注入 CSP，而 module worker 的同源脚本响应在 Tauri 下无法
+ *   按资产粒度加响应头，当前按桌面应用可接受的风险档位处理（脚本来历由用户
+ *   把关，导入时展示元数据）
  * - 脚本间共享 worker 全局（Function 作用域隔离声明），恶意脚本仍可能干扰其他
- *   脚本的全局状态——与洛雪「一个脚本一个窗口」相比弱一档，属于桌面应用可
- *   接受的风险档位（脚本来历由用户把关，导入时展示元数据）
+ *   脚本的全局状态——与洛雪「一个脚本一个窗口」相比弱一档
  *
  * 消息协议（主线程 ⇄ worker）：
  *   → { type: 'load', scriptId, script, meta }

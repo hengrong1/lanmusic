@@ -2180,6 +2180,26 @@ pub async fn get_lyrics(app: AppHandle, id: i64) -> Result<Option<String>, Strin
         .map_err(|e| e.to_string())?
 }
 
+/// 重新搜索/提取专辑封面（播放页手动操作）：清掉已缓存封面与「确认无封面」哨兵，
+/// 重走一遍提取链（WebDAV 目录约定 / 内嵌 / 同级 cover 文件，见 covers.rs）。
+/// 返回是否拿到了封面；提取含文件解析与可能的 WebDAV 网络 IO，必须 spawn_blocking。
+#[tauri::command]
+pub async fn refresh_cover(app: AppHandle, album_id: i64) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<bool, String> {
+        let state = app.state::<crate::state::AppState>();
+        let jpg = state.covers_dir.join(format!("{album_id}.jpg"));
+        let none = state.covers_dir.join(format!("{album_id}.none"));
+        let _ = std::fs::remove_file(&jpg);
+        let _ = std::fs::remove_file(&none);
+        if let Ok(conn) = state.db.lock() {
+            let _ = conn.execute("UPDATE albums SET has_cover = 0 WHERE id = ?1", [album_id]);
+        }
+        Ok(crate::covers::ensure_cover(&app, album_id)?.is_some())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// QRC 逐字歌词解析：解密（新旧两种加密格式）+ 词级毫秒时间轴，见 qrc.rs。
 /// 非 QRC 内容返回 None，前端回退 LRC/纯文本解析。
 #[tauri::command]
@@ -3660,9 +3680,16 @@ pub async fn online_search(
 
 /// 登记远程代理目标（脚本解析出的播放地址 / 搜索结果封面），返回 token。
 /// 前端拿 token 拼 `music://remote/{token}` / `cover://online/{token}`（见 api/scheme.ts）。
+/// `cache_key`：播放直链传曲目身份（脚本|平台|歌id|音质），macOS 转码 WAV 缓存按它
+/// 命中——播放 token 每次都会换新，缓存键绝不能含 token（否则同一首歌重复播放
+/// 每次都重新下载转码）；封面等非音频目标不传。
 #[tauri::command]
-pub fn online_proxy_register(url: String, headers: Vec<(String, String)>) -> Result<String, String> {
-    crate::online::register_proxy_target(url, headers)
+pub fn online_proxy_register(
+    url: String,
+    headers: Vec<(String, String)>,
+    cache_key: Option<String>,
+) -> Result<String, String> {
+    crate::online::register_proxy_target(url, headers, cache_key)
 }
 
 /// 释放代理目标（播放结束/切歌时调用，防注册表无限增长）

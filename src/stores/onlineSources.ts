@@ -7,8 +7,9 @@ import { onlineCoverUrl, proxyRemoteUrl } from '@/api/scheme'
 import { toast } from '@/composables/useToast'
 import { t as tr } from '@/i18n/translate'
 
-/** 洛雪协议白名单（与 Rust/洛雪 preload 一致；脚本多报的源/音质会被过滤） */
-const ALL_SOURCES = ['kw', 'kg', 'tx', 'wy', 'mg', 'local'] as const
+/** 洛雪协议白名单（与 Rust/洛雪 preload 一致；脚本多报的源/音质会被过滤）。
+ *  顺序即界面展示顺序（平台支持摘要等）：酷狗在前、酷我在后 */
+const ALL_SOURCES = ['kg', 'kw', 'tx', 'wy', 'mg', 'local'] as const
 const SUPPORT_QUALITYS = ['128k', '320k', 'flac', 'flac24bit'] as const
 
 /** musicUrl 解析结果缓存时长（直链一般有时效，取保守的 8 分钟） */
@@ -65,6 +66,17 @@ export const useOnlineSourcesStore = defineStore('onlineSources', () => {
   /** 下载中的结果行 key（platform:songmid）集合 */
   const downloadingKeys = ref(new Set<string>())
 
+  /** 搜索结果替换前：释放新结果不再引用的封面 token（Rust 注册表防无限增长）。
+   *  封面下载失败只会导致标签缺封面（fetch_cover_bytes 静默跳过），提前释放无副作用 */
+  function pruneCoverTokens(keepUrls: Set<string>) {
+    for (const [url, token] of coverTokens) {
+      if (!keepUrls.has(url)) {
+        coverTokens.delete(url)
+        api.onlineProxyRelease(token).catch(() => {})
+      }
+    }
+  }
+
   async function searchOnline(
     keyword: string,
     platforms: string[],
@@ -81,6 +93,7 @@ export const useOnlineSourcesStore = defineStore('onlineSources', () => {
           rows[i].coverToken = await coverToken(row.albumPic).catch(() => null)
         }),
       )
+      pruneCoverTokens(new Set(rows.map((r) => r.albumPic).filter((u): u is string => !!u)))
       searchResults.value = rows
       searchErrors.value = outcome.errors
       return { count: rows.length, allFailed: !rows.length && outcome.errors.length > 0 }
@@ -360,6 +373,12 @@ export const useOnlineSourcesStore = defineStore('onlineSources', () => {
     return preferred
   }
 
+  /** 指定平台「将被选用」的脚本所声明的音质档（与 resolveMusicUrl 的 pickScript
+   *  一致）：下载菜单据此禁用未声明档位，避免选中后被 pickQuality 静默降级 */
+  function qualitysFor(platform: string): string[] {
+    return pickScript(platform)?.qualitys ?? []
+  }
+
   /** 通用脚本请求：发 request 消息并等待回包（musicUrl / lyric 等共用） */
   function requestViaWorker(scriptId: number, platform: string, action: string, info: Record<string, unknown>, timeoutMs = RESOLVE_TIMEOUT): Promise<unknown> {
     return new Promise<unknown>((resolve, reject) => {
@@ -401,26 +420,32 @@ export const useOnlineSourcesStore = defineStore('onlineSources', () => {
     })
   }
 
-  /** 解析播放直链（按平台路由到可用脚本；缓存 8 分钟；同 key 请求复用中的 Promise） */
-  async function resolveMusicUrl(platform: string, musicInfo: Record<string, unknown>, preferredQuality = '320k'): Promise<{ url: string; quality: string }> {
+  /** 解析播放直链（按平台路由到可用脚本；缓存 8 分钟；同 key 请求复用中的 Promise）。
+   *  返回的 key 即曲目身份（脚本|平台|歌id|音质）：既是 URL 缓存键，也作为
+   *  macOS 转码 WAV 缓存的身份键传给 onlineProxyRegister（见 trackSrc） */
+  async function resolveMusicUrl(platform: string, musicInfo: Record<string, unknown>, preferredQuality = '320k'): Promise<{ url: string; quality: string; key: string }> {
     const picked = pickScript(platform)
     if (!picked) throw new Error(tr('online.noScriptForPlatform', { platform }))
     const quality = pickQuality(preferredQuality, picked.qualitys)
     const songmid = String((musicInfo as { songmid?: unknown }).songmid ?? '')
     const key = `${picked.scriptId}|${platform}|${songmid}|${quality}`
     const cached = urlCache.get(key)
-    if (cached && cached.expires > Date.now()) return { url: cached.url, quality }
+    if (cached && cached.expires > Date.now()) return { url: cached.url, quality, key }
     const existing = pendingByUrl.get(key)
-    if (existing) return { url: await existing, quality }
+    if (existing) return { url: await existing, quality, key }
     const promise = requestViaWorker(picked.scriptId, platform, 'musicUrl', { type: quality, musicInfo })
       .then((res) => {
         const url = String(res)
+        // 顺手清理过期项：缓存条目从不主动删除，长会话下 Map 会无限增长
+        for (const [k, v] of urlCache) {
+          if (v.expires <= Date.now()) urlCache.delete(k)
+        }
         urlCache.set(key, { url, expires: Date.now() + URL_CACHE_TTL })
         return url
       })
       .finally(() => pendingByUrl.delete(key))
     pendingByUrl.set(key, promise)
-    return { url: await promise, quality }
+    return { url: await promise, quality, key }
   }
 
   /**
@@ -455,8 +480,10 @@ export const useOnlineSourcesStore = defineStore('onlineSources', () => {
     t: OnlineTrack,
     preferredQuality?: string,
   ): Promise<{ src: string; url: string; quality: string; token: string }> {
-    const { url, quality } = await resolveMusicUrl(t.platform, t.musicInfo, preferredQuality ?? '320k')
-    const token = await api.onlineProxyRegister(url, [])
+    const { url, quality, key } = await resolveMusicUrl(t.platform, t.musicInfo, preferredQuality ?? '320k')
+    // cacheKey=曲目身份：macOS 转码 WAV 缓存按它命中，同一首歌重复播放
+    // （token 每次都换新、直链签名也可能变）不再重新下载转码
+    const token = await api.onlineProxyRegister(url, [], key)
     return { src: proxyRemoteUrl(token), url, quality, token }
   }
 
@@ -476,25 +503,6 @@ export const useOnlineSourcesStore = defineStore('onlineSources', () => {
 
   function coverSrc(token: string | null | undefined): string | null {
     return token ? onlineCoverUrl(token) : null
-  }
-
-  /** 下载：解析直链 → Rust 流式落盘。返回落地路径 */
-  async function downloadFile(t: OnlineTrack, dir: string, preferredQuality = '320k'): Promise<string> {
-    const { url } = await resolveMusicUrl(t.platform, t.musicInfo, preferredQuality)
-    const ext = extFromUrl(url)
-    const name = `${sanitizeName(t.artist ?? '')} - ${sanitizeName(t.title)}${ext ? '.' + ext : ''}`
-    // 标签元数据：标题/艺人/专辑/封面（歌词由调用方按需传入或留空）
-    return api.onlineDownload(url, [], dir, name, {
-      title: t.title,
-      artist: t.artist ?? null,
-      album: t.album,
-      coverToken: t.coverToken,
-      lyric: null,
-    })
-  }
-
-  function sanitizeName(s: string): string {
-    return s.replace(/[\\/:*?"<>|]/g, ' ').replace(/\s+/g, ' ').trim() || 'download'
   }
 
   function extFromUrl(url: string): string {
@@ -551,10 +559,10 @@ export const useOnlineSourcesStore = defineStore('onlineSources', () => {
     searchOnline,
     coverToken,
     coverSrc,
-    downloadFile,
     extFromUrl,
     releaseToken,
     pickQuality,
+    qualitysFor,
     SUPPORT_QUALITYS,
   }
 })

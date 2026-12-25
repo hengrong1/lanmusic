@@ -470,6 +470,8 @@ export interface OnlineTrack extends Track {
   songmid: string
   /** 封面代理 token（cover://online/{token}；null = 无封面） */
   coverToken: string | null
+  /** 封面源 URL（搜索结果 albumPic 原样保留；重新搜索封面时据此重登记 token，缺省时按歌名重搜） */
+  albumPic?: string | null
   /** 原样传给音源脚本的 musicInfo（Rust 侧构造，含各平台兼容别名） */
   musicInfo: Record<string, unknown>
 }

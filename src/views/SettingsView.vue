@@ -80,6 +80,7 @@ import { useI18n } from 'vue-i18n'
 import {
   BaseButton,
   BaseButtonGroup,
+  BaseCheckbox,
   BaseInput,
   BaseModal,
   BaseSwitch,
@@ -339,6 +340,8 @@ async function doImportFile() {
   }
 }
 
+/** 勾选/取消音源：单选生效（后端启用某脚本时会在事务内停用其余脚本；
+ *  取消勾选当前生效源 = 全部停用，在线音乐页随之显示「暂无可用音源」） */
 async function toggleScriptEnabled(s: { id: number; enabled: boolean }) {
   try {
     await api.sourceScriptSetEnabled(s.id, !s.enabled)
@@ -1532,6 +1535,9 @@ const showWebdavLimits = computed(() => showWebdav.value || library.sources.some
             <!-- 脚本列表 -->
             <section>
               <div class="space-y-2">
+                <p v-if="onlineStore.scripts.length" class="px-1 text-xs text-zinc-400">
+                  {{ t('online.singleActiveHint') }}
+                </p>
                 <div
                   v-for="s in onlineStore.scripts"
                   :key="s.id"
@@ -1543,7 +1549,7 @@ const showWebdavLimits = computed(() => showWebdav.value || library.sources.some
                     </div>
                     <div class="min-w-0 flex-1">
                       <div class="flex items-center gap-2">
-                        <p class="min-w-0 truncate text-sm font-medium text-zinc-800 dark:text-zinc-100">{{ s.name }}</p>
+                        <p class="min-w-0 truncate text-sm font-medium text-zinc-800 dark:text-zinc-100" v-tooltip="s.name">{{ s.name }}</p>
                         <span v-if="s.version" class="shrink-0 rounded bg-zinc-100 px-1.5 py-0.5 text-[10px] text-zinc-500 dark:bg-zinc-800 dark:text-zinc-400">{{ s.version }}</span>
                         <!-- 状态徽标：就绪 / 加载中 / 失败（禁用时不显示） -->
                         <span
@@ -1562,7 +1568,7 @@ const showWebdavLimits = computed(() => showWebdav.value || library.sources.some
                       <div class="mt-1 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-zinc-400">
                         <span v-if="s.author" class="shrink-0">{{ s.author }}</span>
                         <span v-if="scriptSourcesSummary(s.id)" class="min-w-0 truncate" v-tooltip="scriptSourcesSummary(s.id)">{{ scriptSourcesSummary(s.id) }}</span>
-                        <span v-if="s.description" class="min-w-0 truncate">{{ s.description }}</span>
+                        <span v-if="s.description" class="min-w-0 truncate" v-tooltip="s.description">{{ s.description }}</span>
                         <button
                           v-if="s.homepage && /^https?:\/\//.test(s.homepage)"
                           type="button"
@@ -1581,7 +1587,12 @@ const showWebdavLimits = computed(() => showWebdav.value || library.sources.some
                       >
                         {{ t('online.update') }}
                       </BaseButton>
-                      <BaseSwitch :model-value="s.enabled" size="sm" @update:model-value="() => toggleScriptEnabled(s)" />
+                      <BaseCheckbox
+                        :model-value="s.enabled"
+                        size="sm"
+                        :label="t('online.active')"
+                        @update:model-value="() => toggleScriptEnabled(s)"
+                      />
                       <BaseButton
                         variant="ghost"
                         tone="danger"

@@ -1,7 +1,6 @@
 import { createApp, type App as VueApp } from 'vue'
 import { createPinia } from 'pinia'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import App from './App.vue'
 import { applyStoredFont } from './composables/useAppFont'
 import { installTooltip } from './directives/tooltip'
 import { dragDialog } from './directives/dragDialog'
@@ -178,7 +177,12 @@ async function boot() {
     // 首次启动渲染引导页（见 views/OnboardingView.vue）；已完成引导则正常进主界面。
     // 引导页不依赖 pinia store，按需动态加载，主界面 bundle 不背它的体积。
     const firstRun = await isFirstRun()
-    const Root = firstRun ? (await import('./views/OnboardingView.vue')).default : App
+    // 主界面 App.vue 也必须动态加载：歌词窗/托盘窗共用同一入口，若静态 import App
+    // 会在 boot 前先求值整个主界面模块图（所有视图/组件/store/icons），new WebView
+    // 开歌词窗时白等数秒才能渲染——动态 import 后小窗只加载自己需要的模块
+    const Root = firstRun
+      ? (await import('./views/OnboardingView.vue')).default
+      : (await import('./App.vue')).default
     const app = createApp(Root)
     if (!firstRun) app.use(createPinia())
     app.use(i18n)

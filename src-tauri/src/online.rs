@@ -56,10 +56,24 @@ fn encode_query(s: &str) -> String {
 pub struct ProxyTarget {
     pub url: String,
     pub headers: Vec<(String, String)>,
+    /// 转码缓存身份键（macOS 在线 FLAC/Ogg 转码 WAV 的缓存命中用）：
+    /// 曲目身份（脚本|平台|歌 id|音质）。同一首歌重复播放时脚本可能返回不同的
+    /// 签名直链、且播放 token 每次都会换新，按 URL/token 做缓存键都会 miss
+    /// 导致重新下载转码；按曲目身份则稳定命中。None = 退回按 URL。
+    pub cache_key: Option<String>,
+    /// 登记时刻（TTL 惰性清理用，见 `proxy_target`）
+    created_at: Instant,
 }
 
 static PROXY_TARGETS: OnceLock<Mutex<HashMap<String, Arc<ProxyTarget>>>> = OnceLock::new();
 static PROXY_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 注册表条目存活上限（惰性清理）。前端切歌会显式 release 播放直链 token，
+/// 但搜索封面 token（每次搜索最多登记 4 平台 × 20 条）从不释放，长会话会无限
+/// 积累——这里做兜底回收。24h：覆盖「单曲循环挂机整夜」等长播放会话（音乐
+/// token 过期命中 404 只是提前结束播放，不损坏数据）；条目均为会话级内存，
+/// 重启即清。
+const PROXY_TARGET_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 fn registry() -> &'static Mutex<HashMap<String, Arc<ProxyTarget>>> {
     PROXY_TARGETS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -87,10 +101,21 @@ fn validate_headers(headers: &[(String, String)]) -> Result<(), String> {
     Ok(())
 }
 
-/// 登记一个远程代理目标，返回 24 位十六进制 token（协议路由按此格式校验）
-pub fn register_proxy_target(url: String, headers: Vec<(String, String)>) -> Result<String, String> {
+/// 登记一个远程代理目标，返回 24 位十六进制 token（协议路由按此格式校验）。
+/// `cache_key`：可选的转码缓存身份键（播放直链传曲目身份，封面等不传）。
+pub fn register_proxy_target(
+    url: String,
+    headers: Vec<(String, String)>,
+    cache_key: Option<String>,
+) -> Result<String, String> {
     validate_proxy_url(&url)?;
     validate_headers(&headers)?;
+    if let Some(k) = &cache_key {
+        // 只做长度约束：键会被哈希后进文件名，内容不限
+        if k.is_empty() || k.len() > 512 {
+            return Err("缓存键长度非法".to_string());
+        }
+    }
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
@@ -103,12 +128,51 @@ pub fn register_proxy_target(url: String, headers: Vec<(String, String)>) -> Res
     registry()
         .lock()
         .map_err(|_| "代理注册表不可用".to_string())?
-        .insert(token.clone(), Arc::new(ProxyTarget { url, headers }));
+        .insert(
+            token.clone(),
+            Arc::new(ProxyTarget {
+                url,
+                headers,
+                cache_key,
+                created_at: Instant::now(),
+            }),
+        );
     Ok(token)
 }
 
 pub fn proxy_target(token: &str) -> Option<Arc<ProxyTarget>> {
-    registry().lock().ok()?.get(token).cloned()
+    let mut map = registry().lock().ok()?;
+    // 借查询时机惰性清理超期条目（无独立后台线程；查询频率足够高，不会积压）
+    let swept = sweep_expired(&mut map);
+    let hit = map.get(token).cloned();
+    drop(map);
+    // 过期 token 不会再被路由，转码标记集合（macOS）同步回收
+    #[cfg(target_os = "macos")]
+    if !swept.is_empty() {
+        let set = TRANSCODE_TOKENS.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+        if let Ok(mut set) = set.lock() {
+            for k in &swept {
+                set.remove(k);
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = swept;
+    hit
+}
+
+/// 清理超过 TTL 的条目，返回被清除的 token 列表
+fn sweep_expired(map: &mut HashMap<String, Arc<ProxyTarget>>) -> Vec<String> {
+    let now = Instant::now();
+    let expired: Vec<String> = map
+        .iter()
+        .filter(|(_, v)| now.duration_since(v.created_at) >= PROXY_TARGET_TTL)
+        .map(|(k, _)| k.clone())
+        .collect();
+    for k in &expired {
+        map.remove(k);
+    }
+    expired
 }
 
 pub fn release_proxy_target(token: &str) {
@@ -263,7 +327,15 @@ pub fn list_scripts(conn: &Connection) -> Vec<SourceScriptInfo> {
     }
 }
 
-/// 导入脚本（文本）。同一脚本原文重复导入时返回已有条目（不重复建行）。
+/// 导入脚本（文本）。去重/更新规则：
+/// - 带 update_url（在线导入/更新）且已存在同来源链接的条目：视为同一脚本的新版本，
+///   原地覆盖脚本与元数据（保留 created_at 与原启用状态，不新建重复行）
+/// - 否则按原文精确去重：同内容已存在则直接返回已有条目（若此前从文件/文本导入、
+///   这次经链接导入，顺手补上 update_url 供后续更新）
+/// - 都不命中则新建条目
+///
+/// 单活约束：新导入与重复导入都会激活该脚本并停用其它脚本；来源更新保持原启用状态
+/// （更新一个未启用的脚本不会悄悄切换当前生效源）。
 pub fn import_script_text(
     conn: &Connection,
     script: &str,
@@ -278,6 +350,39 @@ pub fn import_script_text(
     }
     let meta = parse_script_meta(script);
     let now = now_millis();
+    let update_url = update_url.map(str::trim).filter(|u| !u.is_empty());
+
+    // 来源链接更新：同一 update_url = 同一脚本 → 原地覆盖（保留启用状态）
+    if let Some(u) = update_url {
+        let existing_by_url: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM source_scripts WHERE update_url = ?1 ORDER BY id ASC LIMIT 1",
+                [u],
+                |r| r.get(0),
+            )
+            .ok();
+        if let Some(id) = existing_by_url {
+            conn.execute(
+                "UPDATE source_scripts
+                 SET name = ?1, description = ?2, author = ?3, version = ?4, homepage = ?5,
+                     script = ?6, updated_at = ?7
+                 WHERE id = ?8",
+                rusqlite::params![
+                    meta.name,
+                    meta.description,
+                    meta.author,
+                    meta.version,
+                    meta.homepage,
+                    script,
+                    now,
+                    id
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            return get_script_info(conn, id)
+                .ok_or_else(|| "导入失败：读取已有条目出错".to_string());
+        }
+    }
 
     // 原文去重：同内容已存在则直接返回（不更新元数据，脚本没变）
     let existing: Option<i64> = conn
@@ -288,10 +393,28 @@ pub fn import_script_text(
         )
         .ok();
     if let Some(id) = existing {
-        return get_script_info(conn, id).ok_or_else(|| "导入失败：读取已有条目出错".to_string());
+        // 之前从文件/文本导入过、这次经链接导入：补上 update_url，后续可走来源更新
+        if let Some(u) = update_url {
+            let _ = conn.execute(
+                "UPDATE source_scripts SET update_url = ?1
+                 WHERE id = ?2 AND (update_url IS NULL OR update_url = '')",
+                rusqlite::params![u, id],
+            );
+        }
+        // 重复导入视为「我要用这个源」：激活它（单活：停用其余）
+        set_script_enabled(conn, id, true)?;
+        return get_script_info(conn, id)
+            .ok_or_else(|| "导入失败：读取已有条目出错".to_string());
     }
 
-    conn.execute(
+    // 新条目：单活约束——停用其余脚本并插入启用态，事务内完成避免中途失败留下多启用项
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    tx.execute(
+        "UPDATE source_scripts SET enabled = 0, updated_at = ?1 WHERE enabled != 0",
+        [now],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute(
         "INSERT INTO source_scripts (name, description, author, version, homepage, update_url, script, enabled, created_at, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?8)",
         rusqlite::params![
@@ -306,7 +429,8 @@ pub fn import_script_text(
         ],
     )
     .map_err(|e| e.to_string())?;
-    let id = conn.last_insert_rowid();
+    let id = tx.last_insert_rowid();
+    tx.commit().map_err(|e| e.to_string())?;
     get_script_info(conn, id).ok_or_else(|| "导入失败：读取新条目出错".to_string())
 }
 
@@ -371,16 +495,39 @@ pub fn remove_script(conn: &Connection, id: i64) -> bool {
         .unwrap_or(false)
 }
 
+/// 启用/停用脚本。单活约束：启用某脚本时在事务内停用其余全部脚本
+/// （UI 为单选勾选，业务上永远至多一个脚本生效）；停用只影响该脚本（允许全部停用）。
 pub fn set_script_enabled(conn: &Connection, id: i64, enabled: bool) -> Result<(), String> {
-    let n = conn
+    let now = now_millis();
+    if !enabled {
+        let n = conn
+            .execute(
+                "UPDATE source_scripts SET enabled = 0, updated_at = ?2 WHERE id = ?1",
+                rusqlite::params![id, now],
+            )
+            .map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err(format!("脚本不存在: {id}"));
+        }
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    // 先确认目标存在再停用其余（不存在时事务随 drop 回滚，不会误伤当前启用项）
+    let n = tx
         .execute(
-            "UPDATE source_scripts SET enabled = ?1, updated_at = ?2 WHERE id = ?3",
-            rusqlite::params![if enabled { 1 } else { 0 }, now_millis(), id],
+            "UPDATE source_scripts SET enabled = 1, updated_at = ?2 WHERE id = ?1",
+            rusqlite::params![id, now],
         )
         .map_err(|e| e.to_string())?;
     if n == 0 {
         return Err(format!("脚本不存在: {id}"));
     }
+    tx.execute(
+        "UPDATE source_scripts SET enabled = 0, updated_at = ?1 WHERE id != ?2 AND enabled != 0",
+        rusqlite::params![now, id],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -531,7 +678,7 @@ fn search_kw(
     limit: usize,
 ) -> Result<Vec<OnlineSearchResult>, String> {
     let url = format!(
-        "http://search.kuwo.cn/r.s?all={}&ft=music&itemset=web_2016&nodeid=1&pn=0&rn={}&rformat=json&encoding=utf8&vipver=MUSIC_8.7.2.0_W9",
+        "https://search.kuwo.cn/r.s?all={}&ft=music&itemset=web_2016&nodeid=1&pn=0&rn={}&rformat=json&encoding=utf8&vipver=MUSIC_8.7.2.0_W9",
         encode_query(keyword),
         limit
     );
@@ -564,10 +711,15 @@ fn search_kw(
         let album = get_str(item, "ALBUM").map(|s| unescape_entities(&s)).filter(|s| !s.is_empty());
         let album_id = get_str(item, "ALBUMID");
         let duration_ms = get_str(item, "DURATION").and_then(|s| s.parse::<i64>().ok()).map(|s| s * 1000);
-        // 封面：web_albumpic_short 为相对路径（如 "90/33/25.jpg"），拼到酷我图床
+        // 封面：web_albumpic_short 为相对路径（如 "120/s3s94/93/xxx.jpg"，首段是图床
+        // 尺寸档）。默认 120px 档在播放页 HiDPI 大图上发糊——实测同一路径换 1000 档
+        // 仍是同一张图（清晰度更高），只在首段确为 "120" 时改写，未知形态原样拼接
         let album_pic = get_str(item, "web_albumpic_short")
             .filter(|s| !s.is_empty())
-            .map(|s| format!("https://img4.kuwo.cn/star/albumcover/{s}"));
+            .map(|s| match s.strip_prefix("120/") {
+                Some(rest) => format!("https://img4.kuwo.cn/star/albumcover/1000/{rest}"),
+                None => format!("https://img4.kuwo.cn/star/albumcover/{s}"),
+            });
         let music_info = serde_json::json!({
             "songmid": rid,
             "id": rid,
@@ -633,10 +785,11 @@ fn search_kg(
             Some(serde_json::Value::String(s)) => s.parse::<i64>().ok().map(|s| s * 1000),
             _ => None,
         };
-        // Image 带 {size} 占位符（如 stdmusic/{size}/...），取 480px 档
+        // Image 带 {size} 占位符（如 stdmusic/{size}/...）：取 1000px 档（实测 480/800/
+        // 1000 同图，1000 在播放页 HiDPI 大图上不发糊）
         let album_pic = get_str(item, "Image")
             .filter(|s| !s.is_empty())
-            .map(|s| s.replace("{size}", "480"));
+            .map(|s| s.replace("{size}", "1000"));
         // 发行年份：PublishDate 形如 "2018-08-17"
         let year = get_str(item, "PublishDate").and_then(|s| s.get(..4).map(|s| s.to_string()));
         let music_info = serde_json::json!({
@@ -712,7 +865,8 @@ fn search_tx(
         let album_pic = album_mid
             .as_deref()
             .filter(|s| !s.is_empty())
-            .map(|mid| format!("https://y.gtimg.cn/music/photo_new/T002R500x500M000{mid}.jpg"));
+            // 800x800 档：实测 T002R800x800 可用，500x500 在播放页 HiDPI 大图上偏糊
+            .map(|mid| format!("https://y.gtimg.cn/music/photo_new/T002R800x800M000{mid}.jpg"));
         let music_info = serde_json::json!({
             "songmid": songmid,
             "media_mid": get_str(item, "media_mid"),
@@ -968,7 +1122,21 @@ fn sanitize_file_name(name: &str) -> String {
     if trimmed.is_empty() {
         "download".to_string()
     } else {
-        trimmed.chars().take(180).collect()
+        // Windows 保留设备名（CON/PRN/AUX/NUL/COM1-9/LPT1-9，含带扩展名变体如
+        // CON.mp3）作为文件名会让 File::create 直接失败；加前缀规避。各平台
+        // 统一行为，避免同名歌曲跨平台落盘名不一致。
+        let base = trimmed.split('.').next().unwrap_or("").to_ascii_uppercase();
+        const RESERVED: &[&str] = &[
+            "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+            "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8",
+            "LPT9",
+        ];
+        let guarded = if RESERVED.contains(&base.as_str()) {
+            format!("_{trimmed}")
+        } else {
+            trimmed
+        };
+        guarded.chars().take(180).collect()
     }
 }
 
@@ -1213,7 +1381,8 @@ pub struct LyricResult {
 }
 
 /// 按平台取歌词：kw/wy 行级 LRC；kg 走 KRC 逐字歌词（解密后转多时间标签 LRC，
-/// 并从 `[language:...]` 标签提取逐行翻译与逐字罗马音）。
+/// 并从 `[language:...]` 标签提取逐行翻译与逐字罗马音）；tx 走 musicu QRC 逐字歌词
+/// （crypt=1 加密载荷，QQ 改版 3DES + zlib，解密后转多时间标签 LRC + 翻译/罗马音）。
 pub fn fetch_lyric(platform: &str, songmid: &str) -> Result<Option<LyricResult>, String> {
     if songmid.is_empty() {
         return Ok(None);
@@ -1296,7 +1465,7 @@ pub fn fetch_lyric(platform: &str, songmid: &str) -> Result<Option<LyricResult>,
             // LDDC 项目（GPL-3.0）core/decryptor。
             const KRC_KEY: &[u8] = b"@Gaw^2tGQ61-\xce\xd2ni";
             let surl = format!(
-                "http://krcs.kugou.com/search?ver=1&man=yes&client=mobi&keyword=&duration=&hash={songmid}"
+                "https://krcs.kugou.com/search?ver=1&man=yes&client=mobi&keyword=&duration=&hash={songmid}"
             );
             let sv: serde_json::Value = client
                 .get(&surl)
@@ -1320,7 +1489,7 @@ pub fn fetch_lyric(platform: &str, songmid: &str) -> Result<Option<LyricResult>,
                 return Ok(None);
             };
             let durl = format!(
-                "http://krcs.kugou.com/download?ver=1&client=mobi&id={id}&accesskey={accesskey}&fmt=krc&charset=utf8"
+                "https://krcs.kugou.com/download?ver=1&client=mobi&id={id}&accesskey={accesskey}&fmt=krc&charset=utf8"
             );
             let dv: serde_json::Value = client
                 .get(&durl)
@@ -1352,6 +1521,39 @@ pub fn fetch_lyric(platform: &str, songmid: &str) -> Result<Option<LyricResult>,
             };
             Ok(krc_to_lyric(&krc_text))
         }
+        "tx" => {
+            // 首选 musicu GetPlayLyricInfo：加密 QRC 逐字歌词（crypt=1 + qrc=1），
+            // 同时可取翻译（trans）与罗马音（roma，同为加密载荷，QRC 行式）
+            if let Some(r) = fetch_tx_qrc(client, songmid) {
+                return Ok(Some(r));
+            }
+            // 兜底：旧公开歌词接口（无逐字，仅行级 LRC + 翻译）。
+            // nobase64=1 直接返回明文；必须带 Referer: https://y.qq.com/
+            let url = format!(
+                "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid={songmid}&format=json&nobase64=1"
+            );
+            let v: serde_json::Value = client
+                .get(&url)
+                .header("User-Agent", UA_DESKTOP)
+                .header("Referer", "https://y.qq.com/")
+                .send()
+                .and_then(|r| r.error_for_status())
+                .and_then(|r| r.json())
+                .map_err(|e| format!("请求 QQ 歌词失败: {e}"))?;
+            let pick = |key: &str| {
+                v.get(key)
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+            };
+            let lyric = pick("lyric");
+            let trans = pick("trans");
+            if lyric.is_none() && trans.is_none() {
+                return Ok(None);
+            }
+            Ok(Some(LyricResult { lyric, trans, roma: None }))
+        }
         _ => Ok(None),
     }
 }
@@ -1380,6 +1582,131 @@ fn fmt_lrc_tag(ms: u64) -> String {
     let ss = (ms % 60_000) / 1000;
     let mmm = ms % 1000;
     format!("[{mm}:{ss:02}.{mmm:03}]")
+}
+
+/// QRC 解析结果 → 多时间标签逐字 LRC（`[行起]词[词起]词...[行尾]`，与 KRC 输出同格式，
+/// 前端 parseWordLrc 直接消费逐字高亮）；无词行按行级纯文本输出，间奏占位行跳过。
+fn qrc_to_word_lrc(lines: &[crate::qrc::QrcLine]) -> Option<String> {
+    let mut out = String::new();
+    for l in lines {
+        if l.words.is_empty() {
+            let text = l.text.trim();
+            if !text.is_empty() {
+                out.push_str(&fmt_lrc_tag(l.start_time));
+                out.push_str(text);
+                out.push('\n');
+            }
+            continue;
+        }
+        let mut tags = String::new();
+        let mut last_start = l.start_time;
+        for (i, w) in l.words.iter().enumerate() {
+            if i > 0 {
+                tags.push_str(&fmt_lrc_tag(w.start_time));
+            }
+            tags.push_str(&w.word);
+            last_start = last_start.max(w.start_time);
+        }
+        if tags.is_empty() {
+            continue;
+        }
+        out.push_str(&fmt_lrc_tag(l.start_time));
+        out.push_str(&tags);
+        out.push_str(&fmt_lrc_tag(l.end_time.max(last_start)));
+        out.push('\n');
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// QRC 行 → 普通行级 LRC（翻译/罗马音副歌词用：前端按行起点时间挂到主歌词行上）
+fn qrc_to_line_lrc(lines: &[crate::qrc::QrcLine]) -> Option<String> {
+    let mut out = String::new();
+    for l in lines {
+        let text = l.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        out.push_str(&fmt_lrc_tag(l.start_time));
+        out.push_str(text);
+        out.push('\n');
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// QQ 翻译/罗马音字段解码：加密 hex 载荷 → 明文；译词是普通 LRC，罗马音是 QRC 行式；
+/// 统一归一成行级 LRC（解析不了则原样返回明文，交给前端 parseLrc 处理）
+fn tx_sub_lrc(data: &serde_json::Value, key: &str) -> Option<String> {
+    let raw = data.get(key)?.as_str()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let plain = crate::qrc::decrypt_hex(raw).unwrap_or_else(|| raw.to_string());
+    let plain = plain.trim();
+    if plain.is_empty() {
+        return None;
+    }
+    if let Some(lines) = crate::qrc::parse(plain) {
+        if let Some(lrc) = qrc_to_line_lrc(&lines) {
+            return Some(lrc);
+        }
+    }
+    Some(plain.to_string())
+}
+
+/// QQ musicu GetPlayLyricInfo：加密 QRC 逐字歌词 + 翻译 + 罗马音（匿名可用）。
+/// 失败/无内容返回 None，由调用方回退旧公开歌词接口（行级 LRC）
+fn fetch_tx_qrc(client: &reqwest::blocking::Client, songmid: &str) -> Option<LyricResult> {
+    let body = serde_json::json!({
+        "comm": { "ct": 24, "cv": 4747474, "format": "json" },
+        "lyric": {
+            "module": "music.musichallSong.PlayLyricInfo",
+            "method": "GetPlayLyricInfo",
+            "param": {
+                "songMid": songmid,
+                "crypt": 1,
+                "qrc": 1,
+                "trans": 1,
+                "roma": 1,
+                "lrc_t": 0,
+                "qrc_t": 0,
+                "trans_t": 0,
+                "roma_t": 0,
+                "type": 1
+            }
+        }
+    });
+    let v: serde_json::Value = client
+        .post("https://u.y.qq.com/cgi-bin/musicu.fcg")
+        .header("User-Agent", UA_DESKTOP)
+        .header("Referer", "https://y.qq.com/")
+        .json(&body)
+        .send()
+        .and_then(|r| r.error_for_status())
+        .and_then(|r| r.json())
+        .ok()?;
+    let data = v.pointer("/lyric/data")?;
+    let raw_lyric = data.get("lyric").and_then(|x| x.as_str()).unwrap_or("").trim();
+    // 主歌词：加密 hex → QRC 解析 → 多时间标签逐字 LRC；解析不出 QRC 再尝试明文 LRC
+    let mut lyric: Option<String> = None;
+    if !raw_lyric.is_empty() {
+        if let Some(lines) = crate::qrc::parse(raw_lyric) {
+            lyric = qrc_to_word_lrc(&lines);
+        }
+        if lyric.is_none() {
+            let plain = crate::qrc::decrypt_hex(raw_lyric).unwrap_or_else(|| raw_lyric.to_string());
+            if let Some(lines) = crate::qrc::parse(plain.trim()) {
+                lyric = qrc_to_word_lrc(&lines);
+            } else if plain.contains('[') {
+                lyric = Some(plain);
+            }
+        }
+    }
+    let trans = tx_sub_lrc(data, "trans");
+    let roma = tx_sub_lrc(data, "roma");
+    if lyric.is_none() && trans.is_none() && roma.is_none() {
+        return None;
+    }
+    Some(LyricResult { lyric, trans, roma })
 }
 
 /// 把解密后的 KRC 文本解析为歌词三件套：
@@ -1825,8 +2152,8 @@ const a = 1"#;
         let hash = get_str(item, "FileHash").unwrap().to_ascii_lowercase();
         assert_eq!(hash, "48c685f679ffc7cf08b8a8341ca9db44");
         assert_eq!(
-            get_str(item, "Image").unwrap().replace("{size}", "480"),
-            "http://imge.kugou.com/stdmusic/480/20231016/a.jpg"
+            get_str(item, "Image").unwrap().replace("{size}", "1000"),
+            "http://imge.kugou.com/stdmusic/1000/20231016/a.jpg"
         );
         assert_eq!(item["Duration"].as_i64(), Some(176));
     }
@@ -1863,11 +2190,40 @@ const a = 1"#;
     }
 
     #[test]
+    fn sanitize_file_name_defuses_windows_reserved() {
+        // 保留设备名加前缀（含带扩展名变体），普通词不受影响
+        assert_eq!(sanitize_file_name("CON"), "_CON");
+        assert_eq!(sanitize_file_name("con.mp3"), "_con.mp3");
+        assert_eq!(sanitize_file_name("LPT9"), "_LPT9");
+        assert_eq!(sanitize_file_name("Com1"), "_Com1");
+        assert_eq!(sanitize_file_name("concert"), "concert");
+        assert_eq!(sanitize_file_name("NUL "), "_NUL");
+    }
+
+    #[test]
+    fn proxy_target_ttl_sweeps_expired_entries() {
+        let token = register_proxy_target("https://example.com/ttl.mp3".to_string(), vec![], None).unwrap();
+        assert!(proxy_target(&token).is_some());
+        // 人为把条目置为过期：下一次查询应触发惰性清理并返回 None
+        {
+            let mut map = registry().lock().unwrap();
+            let arc = map.get_mut(&token).unwrap();
+            if let Some(t) = Arc::get_mut(arc) {
+                t.created_at = Instant::now() - PROXY_TARGET_TTL - Duration::from_secs(1);
+            }
+        }
+        assert!(proxy_target(&token).is_none());
+        // 已清除的条目不会复活
+        assert!(proxy_target(&token).is_none());
+    }
+
+    #[test]
     fn proxy_token_format_is_validated() {
         // scheme::parse_remote_token 校验 24 位十六进制；这里确保生成格式一致
         let token = register_proxy_target(
             "https://example.com/a.mp3".to_string(),
             vec![("Referer".to_string(), "https://example.com/".to_string())],
+            None,
         )
         .unwrap();
         assert_eq!(token.len(), 24);
@@ -1877,6 +2233,122 @@ const a = 1"#;
         release_proxy_target(&token);
         assert!(proxy_target(&token).is_none());
         // 非 http(s) 地址拒绝登记
-        assert!(register_proxy_target("file:///etc/passwd".to_string(), vec![]).is_err());
+        assert!(register_proxy_target("file:///etc/passwd".to_string(), vec![], None).is_err());
+        // 缓存键长度约束
+        assert!(register_proxy_target("https://a.com/x.mp3".to_string(), vec![], Some(String::new())).is_err());
+        assert!(register_proxy_target("https://a.com/x.mp3".to_string(), vec![], Some("k".repeat(513))).is_err());
+        assert!(register_proxy_target("https://a.com/x.mp3".to_string(), vec![], Some("kw|123|320k".to_string())).is_ok());
+    }
+
+    fn scripts_test_conn() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE source_scripts (
+                id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                author TEXT,
+                version TEXT,
+                homepage TEXT,
+                update_url TEXT,
+                script TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn make_script(name: &str, version: &str, body: &str) -> String {
+        format!("/**\n * @name {name}\n * @version {version}\n */\n{body}")
+    }
+
+    fn enabled_ids(conn: &Connection) -> Vec<i64> {
+        list_scripts(conn)
+            .into_iter()
+            .filter(|s| s.enabled)
+            .map(|s| s.id)
+            .collect()
+    }
+
+    #[test]
+    fn script_import_and_toggle_keep_single_active() {
+        let conn = scripts_test_conn();
+        let a = import_script_text(&conn, &make_script("源A", "1.0", "const a = 1"), None).unwrap();
+        assert_eq!(enabled_ids(&conn), vec![a.id]);
+        let b = import_script_text(&conn, &make_script("源B", "1.0", "const b = 1"), None).unwrap();
+        // 新导入激活自己并停用旧的
+        assert_eq!(enabled_ids(&conn), vec![b.id]);
+        // 勾选 A → 切到 A，B 自动停用
+        set_script_enabled(&conn, a.id, true).unwrap();
+        assert_eq!(enabled_ids(&conn), vec![a.id]);
+        // 取消勾选 A → 允许全部停用
+        set_script_enabled(&conn, a.id, false).unwrap();
+        assert!(enabled_ids(&conn).is_empty());
+        // 重复导入同原文（即使已被停用）→ 返回原条目、不新增行，并重新激活
+        let a2 = import_script_text(&conn, &make_script("源A", "1.0", "const a = 1"), None).unwrap();
+        assert_eq!(a2.id, a.id);
+        assert_eq!(list_scripts(&conn).len(), 2);
+        assert_eq!(enabled_ids(&conn), vec![a.id]);
+        assert!(set_script_enabled(&conn, 99999, true).is_err());
+        // 不存在的 id 启用失败不应误伤当前启用项
+        assert_eq!(enabled_ids(&conn), vec![a.id]);
+    }
+
+    #[test]
+    fn script_update_url_overwrites_in_place() {
+        let conn = scripts_test_conn();
+        let url = "https://example.com/source.js";
+        let first = import_script_text(&conn, &make_script("测试源", "1.0", "const v = 1"), Some(url)).unwrap();
+        assert_eq!(enabled_ids(&conn), vec![first.id]);
+        // 同来源链接的新版本：原地覆盖（id 不变、不新增行）
+        let v2 = make_script("测试源", "2.0", "const v = 2");
+        let updated = import_script_text(&conn, &v2, Some(url)).unwrap();
+        assert_eq!(updated.id, first.id);
+        assert_eq!(updated.version.as_deref(), Some("2.0"));
+        assert_eq!(get_script_text(&conn, first.id).as_deref(), Some(v2.as_str()));
+        assert_eq!(list_scripts(&conn).len(), 1);
+        assert!(updated.enabled);
+        // 未启用的脚本更新后保持未启用（不悄悄切换当前生效源）
+        set_script_enabled(&conn, first.id, false).unwrap();
+        let updated3 = import_script_text(&conn, &make_script("测试源", "3.0", "const v = 3"), Some(url)).unwrap();
+        assert_eq!(updated3.id, first.id);
+        assert!(!updated3.enabled);
+        assert_eq!(list_scripts(&conn).len(), 1);
+        // 不同来源链接、不同原文 → 新条目（单活切到新条目）
+        let other = import_script_text(&conn, &make_script("另一个源", "1.0", "const x = 1"), Some("https://example.com/other.js")).unwrap();
+        assert_ne!(other.id, first.id);
+        assert_eq!(enabled_ids(&conn), vec![other.id]);
+        assert_eq!(list_scripts(&conn).len(), 2);
+    }
+
+    #[test]
+    fn qrc_lines_convert_to_word_and_line_lrc() {
+        use crate::qrc::{QrcLine, QrcWord};
+        let lines = vec![
+            QrcLine {
+                start_time: 1000,
+                end_time: 2000,
+                text: "你好".into(),
+                words: vec![
+                    QrcWord { word: "你".into(), start_time: 1000, end_time: 1400 },
+                    QrcWord { word: "好".into(), start_time: 1400, end_time: 2000 },
+                ],
+            },
+            // 间奏占位：逐字输出跳过，行级输出也不产生空行
+            QrcLine { start_time: 2000, end_time: 2500, text: "".into(), words: vec![] },
+            // 无词标签的普通行：按行级文本输出
+            QrcLine { start_time: 2500, end_time: 3000, text: "plain".into(), words: vec![] },
+        ];
+        assert_eq!(
+            qrc_to_word_lrc(&lines).unwrap(),
+            "[0:01.000]你[0:01.400]好[0:02.000]\n[0:02.500]plain\n"
+        );
+        assert_eq!(
+            qrc_to_line_lrc(&lines).unwrap(),
+            "[0:01.000]你好\n[0:02.500]plain\n"
+        );
     }
 }

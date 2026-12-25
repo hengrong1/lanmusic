@@ -20,7 +20,9 @@ pub(crate) const COVER_NAMES: &[&str] = &[
     "front.jpg",
     "front.png",
 ];
-const MAX_DIM: u32 = 512;
+/// 封面缓存边长上限。播放页大封面为 340 CSS px，HiDPI 屏（2x/3x）实际需要
+/// 680–1020 物理像素——旧值 512 会被放大，显示发糊。1024 覆盖到 3x。
+const MAX_DIM: u32 = 1024;
 
 /// WebDAV 内嵌封面的头部字节试探量：先用小探针命中大多数封面，不中再退到上限
 const REMOTE_COVER_PROBE: u64 = 512 * 1024;
@@ -277,16 +279,38 @@ pub fn purge(covers_dir: &Path, album_ids: &[i64]) {
     }
 }
 
-/// 降采样到 512px 存为 JPEG；解码失败则原样保存
+/// 降采样到 MAX_DIM 存为 JPEG（q90）；不超过上限的图不放大（放大只会更糊）；
+/// 解码失败则原样保存
 pub(crate) fn save_cover(covers_dir: &Path, album_id: i64, bytes: &[u8]) -> Result<(), String> {
     let out = covers_dir.join(format!("{album_id}.jpg"));
     match image::load_from_memory(bytes) {
         Ok(img) => {
-            let img = img.resize(MAX_DIM, MAX_DIM, image::imageops::FilterType::Lanczos3);
-            img.save_with_format(&out, image::ImageFormat::Jpeg)
+            let img = if img.width() > MAX_DIM || img.height() > MAX_DIM {
+                img.resize(MAX_DIM, MAX_DIM, image::imageops::FilterType::Lanczos3)
+            } else {
+                img
+            };
+            let mut file = std::fs::File::create(&out).map_err(|e| e.to_string())?;
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut file, 90)
+                .encode_image(&img)
                 .map_err(|e| e.to_string())
         }
         Err(_) => std::fs::write(&out, bytes).map_err(|e| e.to_string()),
+    }
+}
+
+/// 清空所有已缓存的封面图（只删 `.jpg`，保留 `.none` 哨兵与占位图）：
+/// 封面缓存规格升级（512 → 1024）后让旧图按需重提取。哨兵是「确认无封面」的结论，
+/// 保留可避免对无封面专辑重跑提取（WebDAV 会发网络请求）。
+pub fn purge_cached_images(covers_dir: &Path) {
+    let Ok(rd) = std::fs::read_dir(covers_dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) == Some("jpg") {
+            let _ = std::fs::remove_file(&p);
+        }
     }
 }
 
@@ -350,5 +374,46 @@ pub fn enforce_limit(covers_dir: &Path, max_bytes: u64) {
         if std::fs::remove_file(&path).is_ok() {
             total = total.saturating_sub(size);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "lanmusic-covers-test-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn save_cover_keeps_small_and_caps_large() {
+        let dir = tmp_dir("scale");
+        // 小图不放大：300x300 原尺寸留存
+        let small = image::DynamicImage::ImageRgb8(image::RgbImage::new(300, 300));
+        let mut buf = Vec::new();
+        small
+            .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+            .unwrap();
+        save_cover(&dir, 1, &buf).unwrap();
+        let out = image::open(dir.join("1.jpg")).unwrap();
+        assert_eq!((out.width(), out.height()), (300, 300));
+
+        // 超限图等比压缩到长边 1024（非方图保持比例）
+        let large = image::DynamicImage::ImageRgb8(image::RgbImage::new(2048, 1024));
+        let mut buf2 = Vec::new();
+        large
+            .write_to(&mut std::io::Cursor::new(&mut buf2), image::ImageFormat::Png)
+            .unwrap();
+        save_cover(&dir, 2, &buf2).unwrap();
+        let out2 = image::open(dir.join("2.jpg")).unwrap();
+        assert_eq!((out2.width(), out2.height()), (1024, 512));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

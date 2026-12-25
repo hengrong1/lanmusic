@@ -73,7 +73,8 @@ pub mod codes {
     pub const KEYRING_WRITE_FAILED: &str = "keyring.writeFailed";
 
     // ---- 电源 ----
-    /// SetThreadExecutionState 调用失败（阻止休眠）
+    /// SetThreadExecutionState 调用失败（阻止休眠；仅 Windows 实现使用，其它平台需门控）
+    #[cfg(windows)]
     pub const PREVENT_SLEEP_FAILED: &str = "power.preventSleepFailed";
 
     // ---- 自定义背景 ----

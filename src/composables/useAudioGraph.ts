@@ -59,10 +59,12 @@ export function setOutputVolume(v: number) {
   const val = Math.min(1, Math.max(0, Number.isFinite(v) ? v : 0))
   pendingOutputVolume = val
   if (!ctx || !inputGain) return
-  const t = ctx.currentTime
-  const p = inputGain.gain
-  p.cancelScheduledValues(t)
-  p.setValueAtTime(val, t)
+  // 直接写固有值（等价于在当前时刻 setValueAtTime）：立即生效、无调度时序风险。
+  // 旧写法 cancelScheduledValues(currentTime) + setValueAtTime(val, currentTime) 在
+  // 快速连调时，事件时间可能被音频线程越过而丢失（音量偶发「拖了不动」）。
+  // 淡入淡出的逐帧平滑由 player.ts 自己拆步保证，这里不需要再排程。
+  inputGain.gain.cancelScheduledValues(ctx.currentTime)
+  inputGain.gain.value = val
 }
 
 /** 共享 Web Audio 图是否已就绪（就绪后元素音量/静音失效，用户音量改走 inputGain） */
@@ -71,7 +73,16 @@ export function hasAudioGraph(): boolean {
 }
 
 function resumeIfNeeded() {
-  if (ctx && ctx.state === 'suspended') void ctx.resume().catch(() => {})
+  // 不只 suspended：WebKit 还有 interrupted 态（输出设备切换/系统中断后），
+  // 只查 suspended 会漏掉 interrupted 的永久静音（元素在播、图不吐声）
+  if (ctx && ctx.state !== 'running' && ctx.state !== 'closed') {
+    void ctx.resume().catch(() => {})
+  }
+}
+
+/** 供播放侧在 playing 事件/手势里主动拉起上下文（interrupted/suspended 自愈） */
+export function resumeAudioContext() {
+  resumeIfNeeded()
 }
 
 function hasUserGesture(): boolean {
@@ -255,6 +266,9 @@ export function ensureGraph(): AudioGraph | null {
     // 应用已保存的 EQ 与归一化状态
     applyEqState(pendingEq)
     if (normEnabled.value) applyNormalize(currentNormalizeDb, true, currentNormalizePeak)
+    // 建图可能发生在非手势回调（如 playing 事件触发的预热）：上下文可能以 suspended
+    // 起步，主动尝试恢复一次（无手势时 resume 会被拒，armGesture 会在下次手势再试）
+    resumeIfNeeded()
     armGesture()
   } catch {
     // 创建失败（如二次创建）：静默降级为无音效处理，不影响播放
@@ -267,6 +281,9 @@ export function ensureGraph(): AudioGraph | null {
     }
     ctx = null
     source = null
+    inputGain = null
+    normGain = null
+    bands = []
     analyser = null
     return null
   }

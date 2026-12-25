@@ -248,7 +248,14 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="wrap" class="relative w-full" @keydown="onTriggerKeydown">
+  <!--
+    根元素刻意不带 w-full：block 元素在定宽容器/网格单元里天然撑满（设置页的
+    w-28/w-40/flex-1 包装类用法不受影响）；而放在自动宽度 flex 行里时收缩到内容宽，
+    外部显式宽度类（w-36/w-40）也真正生效——此前根上的 w-full 恒压过外部宽度类，
+    在「自动宽度 shrink-0 父容器 + 父内还有其它内容」时 100% 反向撑爆父容器，
+    把选择器顶出可视区（在线音乐页播放音质下拉溢出屏幕的根因）。
+  -->
+  <div ref="wrap" class="relative" @keydown="onTriggerKeydown">
     <button
       ref="trigger"
       type="button"
