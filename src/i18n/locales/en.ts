@@ -64,7 +64,7 @@ export default {
     importGo: 'Download & import',
     importOr: 'or',
     importTextLabel: 'Import from pasted text',
-    importTextPlaceholder: 'Paste the full LX custom source script text (starts with /** @name ... */)',
+    importTextPlaceholder: 'Paste the full LX custom source script text (starts with a /*{'@'}name ... */ header comment)',
     importTextGo: 'Import text',
     importFile: 'Choose a local file…',
     importHint: 'Scripts run in a local sandbox and only make network requests on demand. Only import scripts from sources you trust. The app ships with no built-in sources.',
