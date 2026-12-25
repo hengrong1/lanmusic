@@ -1014,7 +1014,7 @@ pub fn download_file(
     Ok(dest.display().to_string())
 }
 
-/// 按平台取歌词（kw/wy 公开接口；kg/tx 需要签名/解密暂未接入）。
+/// 按平台取歌词（kw/wy 行级 LRC；kg 走 KRC 逐字歌词解密后转为多时间标签 LRC）。
 /// 返回标准 LRC 文本（行内时间戳），无歌词返回 None。
 pub fn fetch_lyric(platform: &str, songmid: &str) -> Result<Option<String>, String> {
     if songmid.is_empty() {
@@ -1078,8 +1078,164 @@ pub fn fetch_lyric(platform: &str, songmid: &str) -> Result<Option<String>, Stri
                 .map(|s| s.to_string());
             Ok(lrc)
         }
+        "kg" => {
+            // 酷狗 KRC 逐字歌词：搜索（hash 匹配）→ 下载（krc1 魔数 + XOR + zlib）→
+            // 解密后是 `[秒,时长]<偏移,持续,0>字...` 格式，转换为多时间标签 LRC
+            // （`[行起]字[词起]字...[行尾]`），前端 parseWordLrc 直接消费出逐字时间轴。
+            // 注意：密钥是 16 字节（酷狗已弃用旧的 4 字节 [64,71,86,129]），来源见
+            // LDDC 项目（GPL-3.0）core/decryptor。
+            const KRC_KEY: &[u8] = b"@Gaw^2tGQ61-\xce\xd2ni";
+            let surl = format!(
+                "http://krcs.kugou.com/search?ver=1&man=yes&client=mobi&keyword=&duration=&hash={songmid}"
+            );
+            let sv: serde_json::Value = client
+                .get(&surl)
+                .header("User-Agent", UA_DESKTOP)
+                .send()
+                .and_then(|r| r.error_for_status())
+                .and_then(|r| r.json())
+                .map_err(|e| format!("请求酷狗歌词搜索失败: {e}"))?;
+            let Some(cand) = sv
+                .get("candidates")
+                .and_then(|x| x.as_array())
+                .and_then(|a| a.first())
+                .cloned()
+            else {
+                return Ok(None);
+            };
+            let Some(id) = cand.get("id").and_then(|x| x.as_str()) else {
+                return Ok(None);
+            };
+            let Some(accesskey) = cand.get("accesskey").and_then(|x| x.as_str()) else {
+                return Ok(None);
+            };
+            let durl = format!(
+                "http://krcs.kugou.com/download?ver=1&client=mobi&id={id}&accesskey={accesskey}&fmt=krc&charset=utf8"
+            );
+            let dv: serde_json::Value = client
+                .get(&durl)
+                .header("User-Agent", UA_DESKTOP)
+                .send()
+                .and_then(|r| r.error_for_status())
+                .and_then(|r| r.json())
+                .map_err(|e| format!("请求酷狗歌词下载失败: {e}"))?;
+            let Some(content_b64) = dv.get("content").and_then(|x| x.as_str()) else {
+                return Ok(None);
+            };
+            let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(content_b64) else {
+                return Ok(None);
+            };
+            if raw.len() <= 4 || &raw[..4] != b"krc1" {
+                return Ok(None);
+            }
+            let data = &raw[4..];
+            let dec: Vec<u8> = data
+                .iter()
+                .enumerate()
+                .map(|(i, b)| b ^ KRC_KEY[i % KRC_KEY.len()])
+                .collect();
+            let Some(krc_text) = miniz_oxide::inflate::decompress_to_vec_zlib(&dec)
+                .ok()
+                .and_then(|v| String::from_utf8(v).ok())
+            else {
+                return Ok(None);
+            };
+            Ok(krc_to_word_lrc(&krc_text))
+        }
         _ => Ok(None),
     }
+}
+
+/// 把解密后的 KRC 文本转换为多时间标签逐字 LRC（`[行起]词[词起]词...[行尾]`）：
+/// - 元数据行（[ti:xxx] / [offset:0] 等）原样保留（前端 META_TAG 跳过、[offset:] 会被读取）；
+/// - 内容行 `[秒,时长秒]<偏移ms,持续ms,0>词...` → 词文本后跟其绝对起点标签，
+///   行尾追加空文本的结束标签（parseWordLrc 识别为行结束）。
+/// 转换失败（行格式不符）的行原样跳过；整体无内容行时返回 None。
+fn krc_to_word_lrc(krc: &str) -> Option<String> {
+    fn fmt_tag(ms: u64) -> String {
+        let mm = ms / 60_000;
+        let ss = (ms % 60_000) / 1000;
+        let mmm = ms % 1000;
+        format!("[{mm}:{ss:02}.{mmm:03}]")
+    }
+    // 内容行判定：`[` 开头且首个字段（到 `,` 或 `]`）能解析为秒数（f64）。
+    // 元数据行（[ti:xxx] 等）的首字段不是数字，自动归入原样保留。
+    let is_content_line = |line: &str| -> bool {
+        let Some(inner) = line.strip_prefix('[') else {
+            return false;
+        };
+        let head = inner
+            .split([',', ']'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        head.parse::<f64>().is_ok()
+    };
+
+    let mut out = String::new();
+    let mut content_lines = 0usize;
+    for raw_line in krc.lines() {
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        if line.is_empty() || !is_content_line(line) {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        // 内容行：`[起,时长]<偏移,持续,0>词...`
+        let Some((header, rest)) = line.strip_prefix('[').and_then(|l| l.split_once(']')) else {
+            continue;
+        };
+        let Some(s_str) = header.split(',').next() else {
+            continue;
+        };
+        let Ok(line_start_ms) = s_str.trim().parse::<u64>() else {
+            continue;
+        };
+        // 行结束 = 行时长（末词可能提前结束，行时长更准确）
+        let line_end_ms = header
+            .split(',')
+            .nth(1)
+            .and_then(|d| d.trim().parse::<u64>().ok())
+            .map(|d| line_start_ms + d)
+            .unwrap_or(line_start_ms);
+
+        // 词段解析：`<偏移,持续,0>文本`，逐段手动切分（不引入 regex 依赖）
+        let mut tags = String::new();
+        let mut last_end = line_start_ms;
+        let mut count = 0usize;
+        let mut ok = true;
+        for chunk in rest.split('<').skip(1) {
+            let Some((params_str, text)) = chunk.split_once('>') else {
+                ok = false;
+                break;
+            };
+            let mut ps = params_str.split(',');
+            let (Some(off), Some(dur)) = (
+                ps.next().and_then(|x| x.trim().parse::<u64>().ok()),
+                ps.next().and_then(|x| x.trim().parse::<u64>().ok()),
+            ) else {
+                ok = false;
+                break;
+            };
+            // 词起点标签：首个词已由行起点标签引导，后续词各自带起点
+            if count > 0 {
+                tags.push_str(&fmt_tag(line_start_ms + off));
+            }
+            tags.push_str(text);
+            last_end = line_start_ms + off + dur;
+            count += 1;
+        }
+        if !ok || count == 0 {
+            continue;
+        }
+        out.push_str(&fmt_tag(line_start_ms));
+        out.push_str(&tags);
+        // 行尾空文本结束标签
+        out.push_str(&fmt_tag(line_end_ms.max(last_end)));
+        out.push('\n');
+        content_lines += 1;
+    }
+    (content_lines > 0).then_some(out)
 }
 
 // ---------------------------------------------------------------- 测试
@@ -1146,6 +1302,27 @@ const a = 1"#;
         let meta = parse_script_meta(script);
         assert_eq!(meta.name, "豆包定制[聚合音源]");
         assert_eq!(meta.author.as_deref(), Some("豆包定制"));
+    }
+
+
+    #[test]
+    fn krc_converts_to_word_lrc() {
+        let krc = "[ti:晴天]\n[offset:0]\n[0,2250]<0,160,0>晴<160,160,0>天<320,160,0> <480,160,0>-\n[2250,2250]<0,450,0>词<450,450,0>：<900,450,0>周\n";
+        let out = krc_to_word_lrc(krc).expect("应转换成功");
+        // 元数据原样保留
+        assert!(out.contains("[ti:晴天]"));
+        assert!(out.contains("[offset:0]"));
+        // 内容行：词后跟绝对起点标签；行尾空文本结束标签
+        assert!(out.contains("[0:00.000]晴[0:00.160]天[0:00.320] [0:00.480]-[0:02.250]"));
+        assert!(out.contains("[0:02.250]词[0:02.700]：[0:03.150]周[0:04.500]"));
+    }
+
+    #[test]
+    fn krc_metadata_with_comma_stays_metadata() {
+        let krc = "[al:叶惠美,精选]\n[0,1000]<0,500,0>歌\n";
+        let out = krc_to_word_lrc(krc).expect("应转换成功");
+        assert!(out.contains("[al:叶惠美,精选]"));
+        assert!(out.contains("[0:00.000]歌[0:01.000]"));
     }
 
     #[test]
