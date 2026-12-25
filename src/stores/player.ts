@@ -638,10 +638,12 @@ export const usePlayerStore = defineStore('player', () => {
       }
     } catch (err) {
       if (stale()) return
-      // 解析失败（脚本报错/无可用源/超时）：与 audio error 同一套兜底（提示 + 连续失败熔断）
-      api.frontendLog('warn', `[online] 解析播放地址失败 ${t.platform}/${t.songmid}: ${err instanceof Error ? err.message : String(err)}`).catch(() => {})
+      // 解析失败（脚本报错/无可用源/超时）：与 audio error 同一套兜底（提示 + 连续失败熔断）。
+      // toast 带上真实原因，方便判断是脚本问题还是网络/平台问题
+      const msg = err instanceof Error ? err.message : String(err)
+      api.frontendLog('warn', `[online] 解析播放地址失败 ${t.platform}/${t.songmid}: ${msg}`).catch(() => {})
       resetPlaybackState()
-      toast(tr('toast.playFailed', { title: t.title }), 'error')
+      toast(tr('online.playFailedReason', { title: t.title, msg }), 'error')
       errorStreak++
       if (errorStreak < MAX_AUTO_SKIP) {
         autoSkipTimer = setTimeout(() => {

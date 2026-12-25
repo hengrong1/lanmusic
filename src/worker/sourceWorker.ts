@@ -835,10 +835,18 @@ function createLxApi(instance: ScriptInstance) {
     send(eventName: string, datas?: Record<string, unknown>) {
       if (eventName === EVENT_NAMES.inited) {
         instance.inited = true
+        // sources 先做一次 JSON 净化：脚本上报对象里若混入函数等不可克隆值，
+        // postMessage 会抛 DataCloneError 直接炸掉脚本装载
+        let sources: unknown = {}
+        try {
+          sources = JSON.parse(JSON.stringify(datas?.sources ?? {}))
+        } catch {
+          sources = {}
+        }
         post({
           type: 'inited',
           scriptId: instance.scriptId,
-          sources: datas?.sources ?? {},
+          sources,
           openDevTools: datas?.openDevTools === true,
         })
       } else if (eventName === EVENT_NAMES.updateAlert) {
@@ -857,16 +865,67 @@ function createLxApi(instance: ScriptInstance) {
     request(url: string, options: Record<string, unknown> | undefined, callback: (err: Error | null, resp?: unknown, body?: unknown) => void) {
       const httpId = ++httpSeq
       const o = options || {}
+      const headers = serializeHeaders(o.headers)
+      const hasContentType = () => headers.some(([k]) => k.toLowerCase() === 'content-type')
+      // needle 语义对齐：
+      // - body：string 原样；Buffer → b64；object → json:true 时 JSON（带 content-type），
+      //   否则按 form-urlencoded 序列化（needle 对未开 json 的对象 body 即此行为）
+      // - form → urlencoded；formData → multipart。
+      // 全部在 worker 内**完整序列化**为可结构化克隆的载荷（对象可能含函数/Buffer
+      // 等不可克隆值，原样 postMessage 会抛 DataCloneError）。
+      let body: { text?: string; b64?: string } | null = null
+      const rawBody = o.body
+      if (typeof rawBody === 'string') {
+        body = { text: rawBody }
+      } else if (rawBody instanceof Uint8Array) {
+        body = { b64: bytesToBase64(rawBody) }
+      } else if (rawBody && typeof rawBody === 'object') {
+        if (o.json === true) {
+          body = { text: JSON.stringify(rawBody) }
+          if (!hasContentType()) headers.push(['content-type', 'application/json'])
+        } else {
+          body = {
+            text: Object.entries(rawBody as Record<string, unknown>)
+              .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(formValueText(v))}`)
+              .join('&'),
+          }
+          if (!hasContentType()) headers.push(['content-type', 'application/x-www-form-urlencoded'])
+        }
+      }
+      if (!body && o.form && typeof o.form === 'object') {
+        const pairs = Object.entries(o.form as Record<string, unknown>).map(
+          ([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(formValueText(v))}`,
+        )
+        body = { text: pairs.join('&') }
+        if (!hasContentType()) headers.push(['content-type', 'application/x-www-form-urlencoded'])
+      }
+      if (!body && o.formData && typeof o.formData === 'object') {
+        const entries = serializeFormEntries(o.formData)
+        const boundary = `----LanMusicBoundary${Date.now().toString(16)}${Math.floor(Math.random() * 1e8).toString(16)}`
+        const chunks: Uint8Array[] = []
+        const pushText = (s: string) => chunks.push(textEncoder.encode(s))
+        for (const e of entries) {
+          pushText(`--${boundary}\r\nContent-Disposition: form-data; name="${e.key}"`)
+          if (typeof e.b64 === 'string') {
+            pushText('\r\nContent-Type: application/octet-stream\r\n\r\n')
+            chunks.push(base64ToBytes(e.b64))
+            pushText('\r\n')
+          } else {
+            pushText(`\r\n\r\n${e.text ?? ''}\r\n`)
+          }
+        }
+        pushText(`--${boundary}--\r\n`)
+        body = { b64: bytesToBase64(concatBytes(chunks)) }
+        if (!hasContentType()) headers.push(['content-type', `multipart/form-data; boundary=${boundary}`])
+      }
       post({
         type: 'http',
         httpId,
         url: String(url),
         options: {
           method: typeof o.method === 'string' ? o.method : 'GET',
-          headers: serializeHeaders(o.headers),
-          body: serializeBodyValue(o.body),
-          form: o.form ?? null,
-          formData: o.formData ? serializeFormEntries(o.formData) : null,
+          headers,
+          body,
           timeout: typeof o.timeout === 'number' ? Math.min(o.timeout, 60000) : null,
         },
       })
@@ -905,6 +964,29 @@ function createLxApi(instance: ScriptInstance) {
   }
 }
 
+/** form/formData 值 → 文本（needle 只支持 string/number/boolean，其余兜底 JSON） */
+function formValueText(v: unknown): string {
+  if (v === null || v === undefined) return ''
+  if (typeof v === 'string') return v
+  if (typeof v === 'number' || typeof v === 'boolean') return String(v)
+  try {
+    return JSON.stringify(v) ?? ''
+  } catch {
+    return String(v)
+  }
+}
+
+function concatBytes(list: Uint8Array[]): Uint8Array {
+  const total = list.reduce((n, b) => n + b.length, 0)
+  const out = new Uint8Array(total)
+  let off = 0
+  for (const b of list) {
+    out.set(b, off)
+    off += b.length
+  }
+  return out
+}
+
 type HttpCallback = (err: Error | null, resp?: unknown, body?: unknown) => void
 const httpCallbacks = new Map<number, HttpCallback>()
 
@@ -920,18 +1002,6 @@ function serializeHeaders(headers: unknown): [string, string][] {
     }
   }
   return out
-}
-
-/** body 序列化：string 原样；Buffer → base64；对象 → JSON（needle 语义由脚本自行控制，这里兜底） */
-function serializeBodyValue(body: unknown): { text?: string; b64?: string } | null {
-  if (body === undefined || body === null) return null
-  if (typeof body === 'string') return { text: body }
-  if (body instanceof Uint8Array) return { b64: bytesToBase64(body) }
-  try {
-    return { text: JSON.stringify(body) }
-  } catch {
-    return { text: String(body) }
-  }
 }
 
 /** form/formData 值 → 可传输形态 */
@@ -994,10 +1064,25 @@ async function handleLoad(scriptId: number, script: string, meta: WorkerMeta): P
   g.window = prevWindow
 }
 
+/** 深净化为可结构化克隆的普通对象（脚本返回值/上报值可能带函数、Proxy 等） */
+function clonePlain<T>(v: T): T {
+  try {
+    return JSON.parse(JSON.stringify(v ?? null)) as T
+  } catch {
+    return null as unknown as T
+  }
+}
+
 function handleAppRequest(reqId: number, scriptId: number, source: string, action: string, info: unknown): void {
   const instance = activeScripts.get(scriptId)
-  const reply = (ok: boolean, payload?: unknown, error?: string) =>
-    post({ type: 'request-result', reqId, ok, result: ok ? payload : undefined, error: ok ? undefined : error })
+  const reply = (ok: boolean, payload?: unknown, error?: string) => {
+    // 净化后再 post：payload（如 lyric 对象）带不可克隆值时降级为错误回包
+    try {
+      post({ type: 'request-result', reqId, ok, result: ok ? clonePlain(payload) : undefined, error: ok ? undefined : error })
+    } catch {
+      post({ type: 'request-result', reqId, ok: false, error: '脚本返回值无法序列化' })
+    }
+  }
   if (!instance) {
     reply(false, undefined, '脚本未就绪')
     return

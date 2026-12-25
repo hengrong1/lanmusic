@@ -254,7 +254,26 @@ export const useOnlineSourcesStore = defineStore('onlineSources', () => {
         reject(new Error(tr('online.resolveTimeout')))
       }, RESOLVE_TIMEOUT)
       pendingResolves.set(reqId, { resolve, reject, timer })
-      worker?.postMessage({ type: 'request', reqId, scriptId, source: platform, action: 'musicUrl', info: { type: quality, musicInfo } })
+      // 关键：musicInfo 来自响应式队列（Vue 深度 reactive 的 Proxy），postMessage
+      // 的结构化克隆**不能**克隆 Proxy——必须先净化成普通对象（2026-12-25 实录：
+      // 不净化时每次解析都抛 "The object can not be cloned."，脚本根本收不到请求）
+      let plainInfo: Record<string, unknown>
+      try {
+        plainInfo = JSON.parse(JSON.stringify(musicInfo ?? {}))
+      } catch {
+        clearTimeout(timer)
+        pendingResolves.delete(reqId)
+        reject(new Error(tr('online.resolveTimeout')))
+        return
+      }
+      try {
+        worker?.postMessage({ type: 'request', reqId, scriptId, source: platform, action: 'musicUrl', info: { type: quality, musicInfo: plainInfo } })
+      } catch (err) {
+        clearTimeout(timer)
+        pendingResolves.delete(reqId)
+        reject(new Error(err instanceof Error ? err.message : String(err)))
+        return
+      }
       if (!worker) {
         clearTimeout(timer)
         pendingResolves.delete(reqId)

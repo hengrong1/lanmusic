@@ -47,6 +47,7 @@ export default {
     resolveTimeout: 'Timed out resolving the playback URL, please retry',
     noRuntime: 'Source scripts are not ready yet',
     noScriptForPlatform: 'No enabled source script supports this platform ({platform})',
+    playFailedReason: 'Failed to play "{title}": {msg}',
     statusReady: 'Ready',
     statusLoading: 'Loading',
     statusError: 'Failed',

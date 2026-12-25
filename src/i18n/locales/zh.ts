@@ -47,6 +47,7 @@ export default {
     resolveTimeout: '解析播放地址超时，请重试',
     noRuntime: '音源脚本尚未就绪',
     noScriptForPlatform: '没有已启用的音源脚本支持该平台（{platform}）',
+    playFailedReason: '「{title}」播放失败：{msg}',
     statusReady: '就绪',
     statusLoading: '加载中',
     statusError: '失败',
