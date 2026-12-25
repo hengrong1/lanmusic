@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { listen } from '@tauri-apps/api/event'
 import { save as saveDialog } from '@tauri-apps/plugin-dialog'
 import { MagnifierIcon as Search } from '@solar-icons/vue/linear/magnifier'
 import { PlayIcon as Play } from '@solar-icons/vue/linear/play'
@@ -16,6 +15,7 @@ import { useI18n } from 'vue-i18n'
 import { api } from '@/api/commands'
 import { onlineCoverUrl } from '@/api/scheme'
 import { usePlayerStore } from '@/stores/player'
+import { storeToRefs } from 'pinia'
 import { useOnlineSourcesStore } from '@/stores/onlineSources'
 import { useNav } from '@/composables/useNav'
 import { toast } from '@/composables/useToast'
@@ -72,7 +72,29 @@ function onQualityChange(v: string | number) {
   localStorage.setItem(LS_QUALITY, quality.value)
 }
 
-const selected = ref<Set<string>>(new Set(PLATFORMS.filter((p) => !p.searchDisabled).map((p) => p.key)))
+// ---- 搜索状态（存于 onlineSources store：跨视图保留，切走再回来不清空）----
+interface ResultRow extends OnlineSearchResult {
+  /** 登记好的封面代理 token（null = 无封面/未登记） */
+  coverToken: string | null
+}
+const {
+  searchKeyword: keyword,
+  searchResults: results,
+  searchErrors,
+  searchRunning: searching,
+  downloadingKeys: downloading,
+} = storeToRefs(online)
+
+/** 平台选择：store 存 string[]，视图按 Set 消费；未选择过时用默认平台（mg 搜索被风控禁用） */
+const selected = computed<Set<string>>({
+  get() {
+    if (online.searchPlatforms.length) return new Set(online.searchPlatforms)
+    return new Set(PLATFORMS.filter((p) => !p.searchDisabled).map((p) => p.key))
+  },
+  set(v) {
+    online.searchPlatforms = [...v]
+  },
+})
 function togglePlatform(key: string) {
   const def = PLATFORMS.find((p) => p.key === key)
   if (def?.searchDisabled) return
@@ -82,26 +104,8 @@ function togglePlatform(key: string) {
   selected.value = next
 }
 
-// ---- 搜索 ----
-const keyword = ref('')
-const searching = ref(false)
-interface ResultRow extends OnlineSearchResult {
-  /** 登记好的封面代理 token（null = 无封面/未登记） */
-  coverToken: string | null
-}
-const results = ref<ResultRow[]>([])
-const searchErrors = ref<{ platform: string; message: string }[]>([])
-
 onMounted(() => {
   void online.init()
-  // 下载进度事件：toast 原地更新（key = 文件名）
-  void listen<{ downloaded: number; total: number }>('online:download-progress', (e) => {
-    const { downloaded, total } = e.payload
-    if (total > 0) {
-      const pct = Math.min(100, Math.round((downloaded / total) * 100))
-      toast(t('online.downloadProgress', { pct: String(pct) }), 'info', 'online-download')
-    }
-  })
 })
 
 async function doSearch() {
@@ -111,28 +115,12 @@ async function doSearch() {
     toast(t('online.selectPlatformFirst'), 'error')
     return
   }
-  searching.value = true
-  searchErrors.value = []
+  online.searchKeyword = kw
   try {
-    const outcome = await api.onlineSearch(kw, [...selected.value], 20)
-    // 逐条登记封面代理 token（并行；失败静默 → 无封面占位）
-    const rows: ResultRow[] = outcome.results.map((r) => ({ ...r, coverToken: null }))
-    await Promise.all(
-      rows.map(async (row, i) => {
-        if (!row.albumPic) return
-        const token = await online.coverToken(row.albumPic).catch(() => null)
-        rows[i].coverToken = token
-      }),
-    )
-    results.value = rows
-    searchErrors.value = outcome.errors
-    if (!rows.length && outcome.errors.length) {
-      toast(t('online.searchAllFailed'), 'error')
-    }
+    const { allFailed } = await online.searchOnline(kw, [...selected.value])
+    if (allFailed) toast(t('online.searchAllFailed'), 'error')
   } catch (err) {
     toast(errorText(err), 'error')
-  } finally {
-    searching.value = false
   }
 }
 
@@ -197,8 +185,6 @@ const activeIndex = computed(() => {
 })
 
 // ---- 下载 ----
-const downloading = ref(new Set<string>())
-
 interface LyricBundle {
   lyric: string | null
   trans: string | null

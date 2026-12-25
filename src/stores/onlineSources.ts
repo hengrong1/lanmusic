@@ -1,7 +1,7 @@
 import { computed, reactive, ref, watch } from 'vue'
 import { defineStore } from 'pinia'
 import { listen } from '@tauri-apps/api/event'
-import type { OnlineSourceInfo, OnlineTrack, SourceScript } from '@/types'
+import type { OnlineSearchResult, OnlineSourceInfo, OnlineTrack, SourceScript } from '@/types'
 import { api } from '@/api/commands'
 import { onlineCoverUrl, proxyRemoteUrl } from '@/api/scheme'
 import { toast } from '@/composables/useToast'
@@ -50,8 +50,44 @@ export const useOnlineSourcesStore = defineStore('onlineSources', () => {
   const pendingByUrl = new Map<string, Promise<string>>()
   /** 封面 URL → token（跨会话去重，注册表在 Rust 侧持续存活） */
   const coverTokens = new Map<string, string>()
+  /** 搜索结果行：搜索结果 + 已登记的封面代理 token */
+  type OnlineSearchRow = OnlineSearchResult & { coverToken: string | null }
 
   const enabledScripts = computed(() => scripts.value.filter((s) => s.enabled))
+
+  // ---- 在线搜索状态（跨视图保留：视图切换销毁重建组件，本地状态会被清空）----
+  const searchKeyword = ref('')
+  /** 搜索平台选择；空数组 = 未选择过，视图按默认平台渲染 */
+  const searchPlatforms = ref<string[]>([])
+  const searchResults = ref<OnlineSearchRow[]>([])
+  const searchErrors = ref<{ platform: string; message: string }[]>([])
+  const searchRunning = ref(false)
+  /** 下载中的结果行 key（platform:songmid）集合 */
+  const downloadingKeys = ref(new Set<string>())
+
+  async function searchOnline(
+    keyword: string,
+    platforms: string[],
+  ): Promise<{ count: number; allFailed: boolean }> {
+    searchRunning.value = true
+    searchErrors.value = []
+    try {
+      const outcome = await api.onlineSearch(keyword, platforms, 20)
+      const rows: OnlineSearchRow[] = outcome.results.map((r) => ({ ...r, coverToken: null }))
+      // 逐条登记封面代理 token（并行；失败静默 → 无封面占位）
+      await Promise.all(
+        rows.map(async (row, i) => {
+          if (!row.albumPic) return
+          rows[i].coverToken = await coverToken(row.albumPic).catch(() => null)
+        }),
+      )
+      searchResults.value = rows
+      searchErrors.value = outcome.errors
+      return { count: rows.length, allFailed: !rows.length && outcome.errors.length > 0 }
+    } finally {
+      searchRunning.value = false
+    }
+  }
 
   // ---- 下载偏好（app_settings KV 持久化）----
   /** 下载目录：空 = 未设置（保存对话框用系统记忆）；有值 = 保存对话框预填该目录 */
@@ -286,6 +322,14 @@ export const useOnlineSourcesStore = defineStore('onlineSources', () => {
         toast(tr('online.transcoding'), 'info', 'online-transcode')
       }
     })
+    // 下载进度：store 只注册一次（视图每次挂载注册会叠加监听）；keyed toast 原地更新
+    void listen<{ downloaded: number; total: number }>('online:download-progress', (e) => {
+      const { downloaded, total } = e.payload
+      if (total > 0) {
+        const pct = Math.min(100, Math.round((downloaded / total) * 100))
+        toast(tr('online.downloadProgress', { pct: String(pct) }), 'info', 'online-download')
+      }
+    })
     await reload()
     await loadDownloadPrefs()
     await loadTagPrefs()
@@ -498,6 +542,13 @@ export const useOnlineSourcesStore = defineStore('onlineSources', () => {
     tagWriteLyric,
     tagWriteExternalLrc,
     setTagPref,
+    searchKeyword,
+    searchPlatforms,
+    searchResults,
+    searchErrors,
+    searchRunning,
+    downloadingKeys,
+    searchOnline,
     coverToken,
     coverSrc,
     downloadFile,
