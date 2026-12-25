@@ -697,12 +697,12 @@ const theme = computed(() =>
           :style="playBtnStyle"
           data-testid="player-toggle"
           :data-playing="player.playing"
-          v-tooltip="player.buffering ? $t('player.buffering') : $t('player.playPauseHint')"
+          v-tooltip="player.buffering || player.onlineSrcLoading ? $t('player.buffering') : $t('player.playPauseHint')"
           @click="player.toggle()"
         >
           <!-- 播放中的脉冲光环（专注模式隐藏，避免光环从屏幕底部边缘露出） -->
           <span
-            v-if="player.playing && !player.buffering && !props.focusHidden"
+            v-if="player.playing && !player.buffering && !player.onlineSrcLoading && !props.focusHidden"
             class="pointer-events-none absolute inset-0 rounded-full bg-violet-400/50 animate-ping [animation-duration:1.8s]"
             :style="pingStyle"
           ></span>
@@ -714,7 +714,7 @@ const theme = computed(() =>
           >
             <!-- 加载中：旋转的圆环 spinner（不显示播放/暂停图标） -->
             <LoaderCircle
-              v-if="player.buffering"
+              v-if="player.buffering || player.onlineSrcLoading"
               key="buffering"
               class="absolute top-1/2 left-1/2 h-5 w-5 -translate-x-1/2 -translate-y-1/2 animate-spin text-white"
             />

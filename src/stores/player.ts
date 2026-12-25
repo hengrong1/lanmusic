@@ -457,6 +457,7 @@ export const usePlayerStore = defineStore('player', () => {
   audio.addEventListener('playing', () => {
     playing.value = true
     buffering.value = false
+    onlineSrcLoading.value = false
     errorStreak = 0
     // 播放启动延迟：从 requestPlay 到真正出声（每次加载只报一次，恢复播放不报）
     if (playStartTick > 0) {
@@ -468,6 +469,7 @@ export const usePlayerStore = defineStore('player', () => {
   })
   audio.addEventListener('pause', () => {
     playing.value = false
+    onlineSrcLoading.value = false
     flushListen(true) // 暂停即结算本片段（恢复后另起一条流水）
   })
   audio.addEventListener('waiting', () => {
@@ -623,6 +625,10 @@ export const usePlayerStore = defineStore('player', () => {
   // ---------- 在线音源播放 ----------
   // 解析序号：快速切歌时旧直链解析回包直接丢弃（在线解析是秒级异步，用户不会等）
   let onlineLoadSeq = 0
+  /** 在线加载进行中（解析 + 转码 + 等待出声）：显式驱动播放条的旋转图标，
+   *  不依赖 buffering（转码期间媒体引擎拿不到数据，中间事件可能在出声前
+   *  把 buffering 关掉——实测转码时旋转图标会提前消失） */
+  const onlineSrcLoading = ref(false)
   /** 当前在线曲目的代理 token：换源成功后释放上一条，防 Rust 注册表无限增长 */
   let lastOnlineToken: string | null = null
 
@@ -658,6 +664,7 @@ export const usePlayerStore = defineStore('player', () => {
     listenSeconds = 0
     playStartTick = performance.now()
     buffering.value = true
+    onlineSrcLoading.value = true
     position.value = 0
     duration.value = t.duration ?? 0
     // 在线曲目暂不落库：歌词尝试音源脚本的 lyric 动作（聚合脚本普遍实现了
@@ -838,6 +845,7 @@ export const usePlayerStore = defineStore('player', () => {
     position.value = 0
     duration.value = 0
     buffering.value = false
+    onlineSrcLoading.value = false
     playing.value = false
   }
 
@@ -1202,5 +1210,6 @@ export const usePlayerStore = defineStore('player', () => {
     toggleFav,
     restore,
     onlineCoverToken,
+    onlineSrcLoading,
   }
 })
