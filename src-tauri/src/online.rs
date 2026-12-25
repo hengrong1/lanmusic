@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -961,6 +961,7 @@ pub fn download_file(
     headers: &[(String, String)],
     dir: &str,
     file_name: &str,
+    meta: Option<&DownloadMeta>,
 ) -> Result<String, String> {
     validate_proxy_url(url)?;
     validate_headers(headers)?;
@@ -1009,7 +1010,148 @@ pub fn download_file(
     }
     let _ = app.emit(DOWNLOAD_PROGRESS_EVENT, DownloadProgress { downloaded, total });
     log::info!("在线下载完成: {} ({downloaded} bytes)", dest.display());
+    if let Some(meta) = meta {
+        write_download_tags(&dest, meta);
+    }
     Ok(dest.display().to_string())
+}
+
+/// 下载文件的元数据（前端随 `online_download` 传入，落盘后写入音频标签）。
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadMeta {
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    /// 搜索结果登记的封面代理 token（`cover://online/{token}` 同源），Rust 侧取图写嵌入封面
+    pub cover_token: Option<String>,
+    /// 歌词文本（标准 LRC），写入 USLT/LYRICS 标签
+    pub lyric: Option<String>,
+}
+
+const TAG_COVER_CAP: u64 = 8 * 1024 * 1024;
+
+/// 按魔数嗅探图片 MIME（标签嵌入封面用）
+fn sniff_image_mime(bytes: &[u8]) -> Option<lofty::picture::MimeType> {
+    use lofty::picture::MimeType;
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        Some(MimeType::Png)
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some(MimeType::Jpeg)
+    } else if bytes.len() > 6 && bytes.starts_with(b"GIF8") {
+        Some(MimeType::Gif)
+    } else if bytes.len() > 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        Some(MimeType::Unknown("image/webp".into()))
+    } else {
+        None
+    }
+}
+
+/// 从封面代理 token 取图片字节（registry 查 URL，走网络桥）。失败返回 None，
+/// 不阻塞下载（标签其余字段照常写入）。
+fn fetch_cover_bytes(token: &str) -> Option<(Vec<u8>, lofty::picture::MimeType)> {
+    let target = proxy_target(token)?;
+    let mut r = bridge_client().get(&target.url).timeout(Duration::from_secs(20));
+    for (k, v) in &target.headers {
+        r = r.header(k.as_str(), v);
+    }
+    let resp = r.send().ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    resp.take(TAG_COVER_CAP + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > TAG_COVER_CAP {
+        return None;
+    }
+    let mime = sniff_image_mime(&bytes)?;
+    Some((bytes, mime))
+}
+
+/// 下载完成后把标题/艺人/专辑/封面/歌词写进音频标签（lofty，按实际格式
+/// 自动选 ID3v2 / Vorbis Comment / MP4 ilst）。失败只记日志：文件本身已
+/// 下载成功，标签缺失不应让整个下载报错。
+fn write_download_tags(dest: &Path, meta: &DownloadMeta) {
+    if let Err(e) = write_download_tags_inner(dest, meta) {
+        log::warn!("写入音频标签失败 {}: {e}", dest.display());
+    } else {
+        log::info!("音频标签已写入: {}", dest.display());
+    }
+}
+
+fn write_download_tags_inner(dest: &Path, meta: &DownloadMeta) -> Result<(), String> {
+    use lofty::config::{ParseOptions, WriteOptions};
+    use lofty::file::{BoundTaggedFile, TaggedFileExt};
+    use lofty::picture::{Picture, PictureType};
+    use lofty::tag::{Accessor, ItemKey, ItemValue, Tag, TagItem};
+
+    let has_any = meta
+        .title
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+        || meta
+            .artist
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+        || meta
+            .album
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+        || meta.cover_token.is_some()
+        || meta
+            .lyric
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+    if !has_any {
+        return Ok(());
+    }
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dest)
+        .map_err(|e| format!("打开文件失败: {e}"))?;
+    let mut bound = BoundTaggedFile::read_from(file, ParseOptions::new())
+        .map_err(|e| format!("解析音频格式失败: {e}"))?;
+    // 取（或新建）主标签：刚下载的文件通常无标签
+    if bound.primary_tag_mut().is_none() && bound.first_tag_mut().is_none() {
+        bound.insert_tag(Tag::new(bound.file_type().primary_tag_type()));
+    }
+    let tag = match bound.primary_tag_mut() {
+        Some(t) => t,
+        None => bound
+            .first_tag_mut()
+            .ok_or_else(|| "创建音频标签失败".to_string())?,
+    };
+    if let Some(t) = meta.title.as_deref().filter(|s| !s.trim().is_empty()) {
+        tag.set_title(t.to_string());
+    }
+    if let Some(a) = meta.artist.as_deref().filter(|s| !s.trim().is_empty()) {
+        tag.set_artist(a.to_string());
+    }
+    if let Some(a) = meta.album.as_deref().filter(|s| !s.trim().is_empty()) {
+        tag.set_album(a.to_string());
+    }
+    if let Some((bytes, mime)) = meta.cover_token.as_deref().and_then(fetch_cover_bytes) {
+        // 文件自带封面时尊重原封面（CDN 直链极少内嵌封面，多数为空）
+        if tag.pictures().is_empty() {
+            let pic = Picture::unchecked(bytes)
+                .pic_type(PictureType::CoverFront)
+                .mime_type(mime)
+                .build();
+            tag.push_picture(pic);
+        }
+    }
+    if let Some(l) = meta.lyric.as_deref().filter(|s| !s.trim().is_empty()) {
+        tag.insert(TagItem::new(ItemKey::Lyrics, ItemValue::Text(l.to_string())));
+    }
+    bound
+        .save(WriteOptions::default())
+        .map_err(|e| format!("写回文件失败: {e}"))
 }
 
 /// 在线歌词结果：主歌词 + 可选的翻译 / 罗马音副歌词（均为标准 LRC 文本）。
@@ -1460,6 +1602,63 @@ const a = 1"#;
         assert_eq!(meta.author.as_deref(), Some("豆包定制"));
     }
 
+
+
+    #[test]
+    fn download_tags_written_to_wav() {
+        use lofty::file::TaggedFileExt;
+        use lofty::tag::ItemKey;
+        // 构造最小合法 WAV（44 字节头 + 8kHz 8bit mono 0.1s 静音）
+        let sample_rate = 8000u32;
+        let data_len = 800u32;
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&sample_rate.to_le_bytes()); // byte rate
+        wav.extend_from_slice(&1u16.to_le_bytes()); // block align
+        wav.extend_from_slice(&8u16.to_le_bytes()); // bits per sample
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        wav.extend_from_slice(&vec![128u8; data_len as usize]);
+
+        let dir = std::env::temp_dir().join("lanmusic_tag_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tag_test.wav");
+        std::fs::write(&path, &wav).unwrap();
+
+        let meta = DownloadMeta {
+            title: Some("测试标题".into()),
+            artist: Some("测试艺人".into()),
+            album: Some("测试专辑".into()),
+            cover_token: None,
+            lyric: Some("[00:01.00]测试歌词".into()),
+        };
+        write_download_tags_inner(&path, &meta).expect("WAV 标签写入应成功");
+
+        let tf = lofty::read_from_path(&path).unwrap();
+        let tag = tf.primary_tag().or_else(|| tf.first_tag()).expect("应有标签");
+        assert_eq!(tag.get_string(ItemKey::TrackTitle), Some("测试标题"));
+        assert_eq!(tag.get_string(ItemKey::TrackArtist), Some("测试艺人"));
+        assert_eq!(tag.get_string(ItemKey::AlbumTitle), Some("测试专辑"));
+        // WAV 的 RiffInfo 不支持歌词项（insert 会被跳过），其余格式（MP3/FLAC/M4A）支持
+        let _ = meta.lyric.clone();
+    }
+
+    #[test]
+    fn download_tags_skipped_when_meta_empty() {
+        let dir = std::env::temp_dir().join("lanmusic_tag_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tag_empty.wav");
+        std::fs::write(&path, b"RIFFnotreally").unwrap();
+        let meta = DownloadMeta { title: None, artist: None, album: None, cover_token: None, lyric: None };
+        // 全空 meta：直接返回 Ok，不碰文件（文件内容无效也不会报错）
+        write_download_tags_inner(&path, &meta).expect("空 meta 应直接跳过");
+    }
 
     #[test]
     fn krc_converts_to_word_lrc() {

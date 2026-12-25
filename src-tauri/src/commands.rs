@@ -3694,7 +3694,7 @@ pub async fn online_lyric(platform: String, songmid: String) -> Result<Option<cr
 }
 
 /// 下载在线文件到用户选择的目录（流式落盘，进度经 `online:download-progress` 事件）。
-/// 必须 async + spawn_blocking。
+/// meta 非空时，下载完成后把标题/艺人/专辑/封面/歌词写进音频标签（失败不阻塞下载）。
 #[tauri::command]
 pub async fn online_download(
     app: AppHandle,
@@ -3702,10 +3702,11 @@ pub async fn online_download(
     headers: Vec<(String, String)>,
     dir: String,
     file_name: String,
+    meta: Option<crate::online::DownloadMeta>,
 ) -> Result<String, String> {
     let app2 = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        crate::online::download_file(&app2, &url, &headers, &dir, &file_name)
+        crate::online::download_file(&app2, &url, &headers, &dir, &file_name, meta.as_ref())
     })
     .await
     .map_err(|e| e.to_string())?

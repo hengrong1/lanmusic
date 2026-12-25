@@ -198,6 +198,22 @@ const activeIndex = computed(() => {
 // ---- 下载 ----
 const downloading = ref(new Set<string>())
 
+/** 取歌词文本（脚本 lyric → 平台公开接口回退），写进下载文件的标签；失败静默 */
+async function fetchLyricForDownload(r: ResultRow): Promise<string | null> {
+  try {
+    const s = await online.resolveLyric(r.platform, r.musicInfo)
+    if (s?.lyric) return s.lyric
+  } catch {
+    /* 脚本不支持 */
+  }
+  try {
+    const res = await api.onlineLyric(r.platform, r.songmid)
+    return res?.lyric ?? null
+  } catch {
+    return null
+  }
+}
+
 async function downloadRow(r: ResultRow) {
   const key = `${r.platform}:${r.songmid}`
   if (downloading.value.has(key)) return
@@ -216,9 +232,18 @@ async function downloadRow(r: ResultRow) {
     const idx = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'))
     const dir = idx > 0 ? path.slice(0, idx) : path
     const fileName = idx > 0 ? path.slice(idx + 1) : path
-    // 预先解析（复用队列里已解析过的缓存），失败尽早提示
-    const { url } = await online.resolveMusicUrl(r.platform, r.musicInfo, quality.value)
-    const dest = await api.onlineDownload(url, [], dir, fileName)
+    // 预先解析（复用队列里已解析过的缓存），失败尽早提示；歌词并行取
+    const [{ url }, lyric] = await Promise.all([
+      online.resolveMusicUrl(r.platform, r.musicInfo, quality.value),
+      fetchLyricForDownload(r),
+    ])
+    const dest = await api.onlineDownload(url, [], dir, fileName, {
+      title: r.name,
+      artist: r.singer || null,
+      album: r.album,
+      coverToken: r.coverToken,
+      lyric,
+    })
     toast(t('online.downloadDone', { path: dest }), 'info', 'online-download')
   } catch (err) {
     toast(t('online.downloadFailed', { msg: errorText(err) }), 'error', 'online-download')

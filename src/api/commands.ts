@@ -271,7 +271,19 @@ export const api = {  // 来源管理
       bodyB64: string
       bodyText: string | null
     }>('online_proxy_http', { req }),
-  /** 下载在线文件到指定目录（流式落盘；进度经 online:download-progress 事件） */
-  onlineDownload: (url: string, headers: [string, string][], dir: string, fileName: string) =>
-    invoke<string>('online_download', { url, headers, dir, fileName }),
+  /** 下载在线文件到指定目录（流式落盘；进度经 online:download-progress 事件）。
+   *  meta 非空时 Rust 侧下载完成后写入音频标签（标题/艺人/专辑/嵌入封面/歌词） */
+  onlineDownload: (
+    url: string,
+    headers: [string, string][],
+    dir: string,
+    fileName: string,
+    meta?: {
+      title?: string | null
+      artist?: string | null
+      album?: string | null
+      coverToken?: string | null
+      lyric?: string | null
+    },
+  ) => invoke<string>('online_download', { url, headers, dir, fileName, meta: meta ?? null }),
 }

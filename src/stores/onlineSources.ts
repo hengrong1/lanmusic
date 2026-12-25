@@ -379,7 +379,14 @@ export const useOnlineSourcesStore = defineStore('onlineSources', () => {
     const { url } = await resolveMusicUrl(t.platform, t.musicInfo, preferredQuality)
     const ext = extFromUrl(url)
     const name = `${sanitizeName(t.artist ?? '')} - ${sanitizeName(t.title)}${ext ? '.' + ext : ''}`
-    return api.onlineDownload(url, [], dir, name)
+    // 标签元数据：标题/艺人/专辑/封面（歌词由调用方按需传入或留空）
+    return api.onlineDownload(url, [], dir, name, {
+      title: t.title,
+      artist: t.artist ?? null,
+      album: t.album,
+      coverToken: t.coverToken,
+      lyric: null,
+    })
   }
 
   function sanitizeName(s: string): string {
