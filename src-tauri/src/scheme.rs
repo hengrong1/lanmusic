@@ -123,7 +123,17 @@ fn music_handle<R: Runtime>(app: AppHandle<R>, req: Request<Vec<u8>>) -> Respons
             .get(RANGE)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
-        return proxy_response_with_headers(&target.url, range.as_deref(), &target.headers);
+        // macOS：WKWebView 解不了裸 FLAC/Ogg 流（实测 fLaC + audio/x-flac → code=4），
+        // 首块嗅探命中后转码为 WAV 供流（与本地/WebDAV 的 Ogg 策略一致）；
+        // Windows/Linux 媒体栈原生支持，直接代理转发。
+        #[cfg(target_os = "macos")]
+        {
+            return serve_remote_macos(&app, &target, &token, range.as_deref());
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            return proxy_response_with_headers(&target.url, range.as_deref(), &target.headers);
+        }
     }
     let Some(id) = parse_id(&req, "track") else {
         return not_found();
@@ -458,16 +468,66 @@ pub(crate) fn proxy_response(
     proxy_response_with_headers(url, client_range, &headers)
 }
 
-/// 经 Rust 代理远程流（在线音源 / WebDAV 共用）：转发 Range 并按 CHUNK 封顶。
-/// extra_headers 为下游请求附带头（WebDAV Basic 认证 / 在线源的 Referer、UA 等）。
-pub(crate) fn proxy_response_with_headers(
+/// macOS：在线 FLAC/Ogg 流转码供流。首块嗅探（proxy_send_inner 返回魔数判定），
+/// 命中后标记 token，下载全量 → transcode 解码为 WAV（缓存）→ 按文件 + Range 供流；
+/// 该 token 的后续分块直接读缓存 WAV，不再重复下载源文件。
+#[cfg(target_os = "macos")]
+fn serve_remote_macos<R: Runtime>(
+    app: &AppHandle<R>,
+    target: &crate::online::ProxyTarget,
+    token: &str,
+    range: Option<&str>,
+) -> Response<Vec<u8>> {
+    let key = transcode_key(token);
+    let fingerprint = token;
+    if crate::online::proxy_transcode_marked(token) {
+        // 转码缓存已存在：直接按 Range 供流
+        if let Some(wav) = crate::transcode::cached_wav_path(app, key, fingerprint) {
+            if let Ok(file) = std::fs::File::open(&wav) {
+                let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+                return serve_file_response(file, "audio/wav", size, range);
+            }
+        }
+        // 缓存丢失（极少，会话内 token 失效/被清理）：重新全量下载并转码
+        return match crate::online::fetch_remote_full(&target.url, &target.headers) {
+            Ok(bytes) => crate::transcode::serve_transcoded(app, key, fingerprint, &bytes, range),
+            Err(_) => bad_gateway(),
+        };
+    }
+    let is_first_chunk = extract_range_start(range).map(|s| s == 0).unwrap_or(true);
+    let (resp, sniff_transcode) =
+        proxy_send_inner(build_proxy_request(&target.url, range, &target.headers), &target.url, range);
+    if is_first_chunk && sniff_transcode {
+        crate::online::mark_proxy_transcode(token);
+        log::info!("music:// 在线流为 FLAC/Ogg（WKWebView 不可解码），全量下载并转码为 WAV: {token}");
+        return match crate::online::fetch_remote_full(&target.url, &target.headers) {
+            Ok(full) => crate::transcode::serve_transcoded(app, key, fingerprint, &full, range),
+            Err(e) => {
+                // 转码下载失败：降级返回原始代理响应（大概率仍不可播，但不更糟）
+                log::warn!("music:// 在线转码全量下载失败: {e}");
+                resp
+            }
+        };
+    }
+    resp
+}
+
+/// token（24 位十六进制）→ 转码缓存键（取前 16 位十六进制转 i64）
+#[cfg(target_os = "macos")]
+fn transcode_key(token: &str) -> i64 {
+    u64::from_str_radix(&token[..16], 16)
+        .map(|v| v as i64)
+        .unwrap_or(0)
+}
+
+/// 构造代理上游请求（统一 Range 封顶与附带头）
+fn build_proxy_request(
     url: &str,
     client_range: Option<&str>,
     extra_headers: &[(String, String)],
-) -> Response<Vec<u8>> {
+) -> reqwest::blocking::RequestBuilder {
     let mut req = client().get(url);
     for (k, v) in extra_headers {
-        // 无效头名/头值不中断播放：跳过（登记时已校验过一轮，这里兜底）
         let (Ok(name), Ok(value)) = (
             reqwest::header::HeaderName::from_bytes(k.as_bytes()),
             reqwest::header::HeaderValue::from_str(v),
@@ -479,19 +539,30 @@ pub(crate) fn proxy_response_with_headers(
     if let Some(r) = client_range {
         req = req.header(RANGE, cap_open_range(r));
     }
-    proxy_send(req, url, client_range)
+    req
 }
 
-/// 发送代理请求并按 CHUNK 封顶构造响应（proxy_response_with_headers 的下半段）
-fn proxy_send(
+/// 经 Rust 代理远程流（在线音源 / WebDAV 共用）：转发 Range 并按 CHUNK 封顶。
+/// extra_headers 为下游请求附带头（WebDAV Basic 认证 / 在线源的 Referer、UA 等）。
+pub(crate) fn proxy_response_with_headers(
+    url: &str,
+    client_range: Option<&str>,
+    extra_headers: &[(String, String)],
+) -> Response<Vec<u8>> {
+    proxy_send_inner(build_proxy_request(url, client_range, extra_headers), url, client_range).0
+}
+
+/// 发送代理请求并按 CHUNK 封顶构造响应；返回 (响应, 首块是否为 FLAC/Ogg)。
+/// 后者供 macOS 在线转码兜底判定（WKWebView 解不了裸 FLAC/Ogg 流）。
+fn proxy_send_inner(
     req: reqwest::blocking::RequestBuilder,
     url: &str,
     client_range: Option<&str>,
-) -> Response<Vec<u8>> {
+) -> (Response<Vec<u8>>, bool) {
     let Ok(resp) = req.send() else {
         // 关键日志：远端完全连不上（DNS/超时/连接被掐），WebDAV 曲目播不了时先看这条
         log::warn!("music:// 远端请求失败（网络错误）: {url}");
-        return bad_gateway();
+        return (bad_gateway(), false);
     };
     let status = resp.status();
     // 在线音源排查关键观测：成功路径也要留痕（host + 状态 + 本次分块字节数），
@@ -507,11 +578,11 @@ fn proxy_send(
         // 否则播放器会把限流误判成「文件不存在」。
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
             log::warn!("music:// 远端暂时不可用（限流/上游故障）{url}: HTTP {status}");
-            return service_unavailable();
+            return (service_unavailable(), false);
         }
         // 404/403 等：文件确实不在或无权限，播放器按「不可用」处理
         log::warn!("music:// 远端拒绝请求 {url}: HTTP {status}");
-        return not_found();
+        return (not_found(), false);
     }
     let content_range: Option<String> = resp
         .headers()
@@ -588,16 +659,40 @@ fn proxy_send(
     if partial {
         builder = builder.header(CONTENT_RANGE, range_value);
     }
-    // Content-Type：优先上游；上游缺失时按音频魔数嗅探（buf 已缓冲，直接看首字节）
-    let content_type = upstream_content_type.unwrap_or_else(|| {
-        let mime = sniff_media_mime(&buf);
-        reqwest::header::HeaderValue::from_static(mime)
-    });
+    // Content-Type：优先上游（x- 变体规范化为标准类型，WebKit 对 x-flac 等支持
+    // 不一致）；上游缺失时按音频魔数嗅探（buf 已缓冲，直接看首字节）
+    let content_type = match upstream_content_type {
+        Some(v) => normalize_mime(&v.to_str().unwrap_or("")),
+        None => sniff_media_mime(&buf).to_string(),
+    };
     builder = builder.header(CONTENT_TYPE, content_type);
-    builder.body(buf).unwrap_or_else(|_| server_error())
+    // 首块是否为 FLAC/Ogg（macOS WKWebView 无法解码裸流，调用方据此走转码兜底）
+    let needs_transcode = buf.starts_with(b"OggS") || buf.starts_with(b"fLaC");
+    let resp = builder.body(buf).unwrap_or_else(|_| server_error());
+    (resp, needs_transcode)
 }
 
-/// 按魔数嗅探常见音频容器的 MIME（嗅不到回退 octet-stream）
+/// WebKit/Chromium 对 x- 变体 MIME 支持不一致：统一规范化为标准音频类型
+fn normalize_mime(ct: &str) -> String {
+    let base = ct
+        .trim()
+        .to_ascii_lowercase()
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    match base.as_str() {
+        "audio/x-flac" => "audio/flac".into(),
+        "audio/x-wav" => "audio/wav".into(),
+        "audio/x-ogg" | "application/ogg" => "audio/ogg".into(),
+        "audio/x-m4a" | "audio/m4a" | "audio/x-mp4" => "audio/mp4".into(),
+        "audio/x-mpeg" | "audio/mp3" => "audio/mpeg".into(),
+        _ => base,
+    }
+}
+
+/// 按魔数嗅探常见音频容器的 MIME（上游未返回 Content-Type 时的兜底）
 fn sniff_media_mime(bytes: &[u8]) -> &'static str {
     if bytes.starts_with(&[0x49, 0x44, 0x33])
         || (bytes.len() > 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0)

@@ -114,6 +114,47 @@ pub fn release_proxy_target(token: &str) {
     }
 }
 
+// ---------------------------------------------------------------- 在线流转码标记（macOS）
+
+/// 首块嗅探为 FLAC/Ogg 的 token 集合（macOS WKWebView 无法解码，需转码为 WAV）。
+/// 标记后该 token 的后续 Range 分块直接从转码缓存 WAV 供流，不再重复下载源文件。
+static TRANSCODE_TOKENS: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+
+pub fn mark_proxy_transcode(token: &str) {
+    TRANSCODE_TOKENS
+        .get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+        .lock()
+        .ok()
+        .map(|mut set| set.insert(token.to_string()));
+}
+
+pub fn proxy_transcode_marked(token: &str) -> bool {
+    TRANSCODE_TOKENS
+        .get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+        .lock()
+        .map(|set| set.contains(token))
+        .unwrap_or(false)
+}
+
+/// 全量下载远程文件（在线转码用；cap 150MB 防失控）
+pub fn fetch_remote_full(url: &str, headers: &[(String, String)]) -> Result<Vec<u8>, String> {
+    validate_proxy_url(url)?;
+    validate_headers(headers)?;
+    let mut r = bridge_client().get(url).timeout(Duration::from_secs(120));
+    for (k, v) in headers {
+        r = r.header(k.as_str(), v);
+    }
+    let resp = r
+        .send()
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| format!("全量下载失败: {e}"))?;
+    let mut bytes = Vec::new();
+    resp.take(150 * 1024 * 1024)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("全量下载中断: {e}"))?;
+    Ok(bytes)
+}
+
 // ---------------------------------------------------------------- 音源脚本存储
 
 /// 音源脚本条目（不含脚本原文；原文经 `source_script_get_script` 单独取，避免列表 IPC 携带大文本）
@@ -512,7 +553,7 @@ fn search_kw(
         else {
             continue;
         };
-        let name = get_str(item, "NAME").unwrap_or_default();
+        let name = unescape_entities(&get_str(item, "NAME").unwrap_or_default());
         if name.is_empty() {
             continue;
         }

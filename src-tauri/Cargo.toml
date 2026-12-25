@@ -100,8 +100,9 @@ objc2 = "0.6.4"
 objc2-core-foundation = "0.3.2"
 objc2-foundation = { version = "0.3.2", features = ["NSData", "NSString", "NSArray", "NSObject", "NSGeometry", "NSAttributedString", "NSRange", "NSTimer", "NSDate"] }
 # macOS WKWebView 不支持 Ogg(Vorbis) 解码：播放前在 Rust 侧转码为 WAV（见 transcode.rs）。
-# 注意 symphonia 0.5 尚未发布 Opus 解码器，Opus-in-Ogg 暂不支持（失败时降级原样供流）
-symphonia = { version = "0.5", default-features = false, features = ["ogg", "vorbis"] }
+# 注意 symphonia 0.5 尚未发布 Opus 解码器，Opus-in-Ogg 暂不支持（失败时降级原样供流）。
+# flac：在线音源（洛雪脚本）常返回裸 FLAC 流，WKWebView 同样解不了 → 在线代理也走转码兜底
+symphonia = { version = "0.5", default-features = false, features = ["ogg", "vorbis", "flac"] }
 
 # --- 关闭增量编译 ---
 # 本机 rustc 1.98.0 在持久化增量元数据时偶发「拒绝访问 (os error 5)」，

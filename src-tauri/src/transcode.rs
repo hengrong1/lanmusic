@@ -57,6 +57,14 @@ pub fn serve_transcoded<R: Runtime>(
     crate::scheme::serve_file_response(file, "audio/wav", size, range)
 }
 
+/// 缓存命中检查（只查不转）：供在线音源代理的后续 Range 分块直接从缓存 WAV 供流，
+/// 避免每块都重新下载源文件
+pub fn cached_wav_path<R: Runtime>(app: &AppHandle<R>, track_id: i64, fingerprint: &str) -> Option<PathBuf> {
+    let dir = cache_dir(app)?;
+    let out = dir.join(format!("{track_id}-{fingerprint}.wav"));
+    (out.metadata().map(|m| m.len() > 44).unwrap_or(false)).then_some(out)
+}
+
 /// 缓存命中检查 + 未命中时解码写入
 fn ensure_wav<R: Runtime>(
     app: &AppHandle<R>,
@@ -64,13 +72,13 @@ fn ensure_wav<R: Runtime>(
     fingerprint: &str,
     source_bytes: &[u8],
 ) -> Result<PathBuf, String> {
+    if let Some(out) = cached_wav_path(app, track_id, fingerprint) {
+        return Ok(out);
+    }
     let dir = cache_dir(app)
         .ok_or_else(|| crate::error::err(crate::error::codes::TRANSCODE_CACHE_DIR))?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let out = dir.join(format!("{track_id}-{fingerprint}.wav"));
-    if out.metadata().map(|m| m.len() > 44).unwrap_or(false) {
-        return Ok(out);
-    }
     decode_to_wav(source_bytes, &out)?;
     Ok(out)
 }
