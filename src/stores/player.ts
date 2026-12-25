@@ -127,6 +127,43 @@ export const usePlayerStore = defineStore('player', () => {
 
   /** 歌词请求序号：连续切歌时旧请求的慢回包直接丢弃，防止 A 的歌词写到 B 身上 */
   let lyricsSeq = 0
+  /** 歌词文本 → 解析应用（QRC 逐字 / 字级 LRC / 行级 LRC / 纯文本）；isStale 防旧回包写脏。
+   *  库曲目（getLyrics → parseQrc）与在线曲目（脚本 lyric）共用这一条解析管线 */
+  async function applyLyricRaw(raw: string, isStale: () => boolean) {
+    // QRC 逐字歌词优先（Rust 侧解密+解析，兼容新旧加密/明文/XML/行式）：
+    // 行级时间轴复用现有滚动/跳转链路（偏移由 activeLyricIndex 统一处理），单词级另存供逐字高亮
+    const qrc = await api.parseQrc(raw).catch(() => null)
+    if (isStale()) return
+    if (qrc && qrc.length) {
+      // 双语/音译歌词：同起点的副行并进上一行（与 parseWordLrc 同口径，两条链路行数口径一致）
+      const folded = foldQrcSubLines(qrc)
+      lyricsWordLines.value = folded
+      lyricsLines.value = qrcToLrcLines(folded)
+      return
+    }
+    // 字级歌词（A2 `<mm:ss.xx>` 写法 与 多标签逐字 `[00:00.000]身[00:00.582]骑` 两种结构）：
+    // 产出与 QRC 同构的逐字数据，复用同一套渲染链路；
+    // 须放在 parseLrc 之前，否则字级时间标签会被当普通文本显示
+    const wordLrc = parseWordLrc(raw)
+    if (isStale()) return
+    if (wordLrc && wordLrc.length) {
+      lyricsWordLines.value = wordLrc
+      lyricsLines.value = qrcToLrcLines(wordLrc)
+      return
+    }
+    const { lines, synced } = parseLrc(raw)
+    if (synced) {
+      lyricsLines.value = lines
+      return
+    }
+    // 加密/二进制内容（如未知方案的加密 QRC）：明确提示，不展示乱码
+    if (looksLikeHexQrc(raw) || looksBinaryish(raw)) {
+      lyricsUnsupported.value = true
+      return
+    }
+    lyricsPlain.value = plainLines(raw)
+  }
+
   async function loadLyrics(t: Track) {
     const my = ++lyricsSeq
     const trackId = t.id
@@ -144,39 +181,7 @@ export const usePlayerStore = defineStore('player', () => {
       // 切歌后旧回包直接丢弃（歌词与偏移都是按曲目记的，不能落到新歌上）
       if (my !== lyricsSeq || current.value?.id !== trackId) return
       if (!raw) return
-      // QRC 逐字歌词优先（Rust 侧解密+解析，兼容新旧加密/明文/XML/行式）：
-      // 行级时间轴复用现有滚动/跳转链路（偏移由 activeLyricIndex 统一处理），单词级另存供逐字高亮
-      const qrc = await api.parseQrc(raw).catch(() => null)
-      // 切歌后旧回包直接丢弃
-      if (my !== lyricsSeq || current.value?.id !== trackId) return
-      if (qrc && qrc.length) {
-        // 双语/音译歌词：同起点的副行并进上一行（与 parseWordLrc 同口径，两条链路行数口径一致）
-        const folded = foldQrcSubLines(qrc)
-        lyricsWordLines.value = folded
-        lyricsLines.value = qrcToLrcLines(folded)
-        return
-      }
-      // 字级歌词（A2 `<mm:ss.xx>` 写法 与 多标签逐字 `[00:00.000]身[00:00.582]骑` 两种结构）：
-      // 产出与 QRC 同构的逐字数据，复用同一套渲染链路；
-      // 须放在 parseLrc 之前，否则字级时间标签会被当普通文本显示
-      const wordLrc = parseWordLrc(raw)
-      if (my !== lyricsSeq || current.value?.id !== trackId) return
-      if (wordLrc && wordLrc.length) {
-        lyricsWordLines.value = wordLrc
-        lyricsLines.value = qrcToLrcLines(wordLrc)
-        return
-      }
-      const { lines, synced } = parseLrc(raw)
-      if (synced) {
-        lyricsLines.value = lines
-        return
-      }
-      // 加密/二进制内容（如未知方案的加密 QRC）：明确提示，不展示乱码
-      if (looksLikeHexQrc(raw) || looksBinaryish(raw)) {
-        lyricsUnsupported.value = true
-        return
-      }
-      lyricsPlain.value = plainLines(raw)
+      await applyLyricRaw(raw, () => my !== lyricsSeq || current.value?.id !== trackId)
     } catch {
       /* 歌词获取失败静默忽略 */
     } finally {
@@ -610,6 +615,23 @@ export const usePlayerStore = defineStore('player', () => {
   /** 当前在线曲目的代理 token：换源成功后释放上一条，防 Rust 注册表无限增长 */
   let lastOnlineToken: string | null = null
 
+  /** 在线曲目歌词：走音源脚本 lyric 动作 → 同一解析管线；失败静默（无歌词） */
+  async function loadOnlineLyrics(t: OnlineTrack, seq: number) {
+    lyricsLoading.value = true
+    try {
+      const online = useOnlineSourcesStore()
+      const res = await online.resolveLyric(t.platform, t.musicInfo)
+      if (seq !== onlineLoadSeq || current.value?.id !== t.id) return
+      const raw = res?.lyric
+      if (!raw) return
+      await applyLyricRaw(raw, () => seq !== onlineLoadSeq || current.value?.id !== t.id)
+    } catch {
+      /* 脚本不支持 lyric / 网络失败：静默无歌词 */
+    } finally {
+      if (seq === onlineLoadSeq) lyricsLoading.value = false
+    }
+  }
+
   async function loadOnline(t: OnlineTrack, autoplay = true) {
     // 与库曲目 load 相同的清场，但不接入听歌统计（listenTrackId=0 即不计秒）
     flushListen(true)
@@ -621,7 +643,8 @@ export const usePlayerStore = defineStore('player', () => {
     buffering.value = true
     position.value = 0
     duration.value = t.duration ?? 0
-    // 在线曲目暂不支持歌词（脚本协议仅 local 源带 lyric）：清掉旧歌残留
+    // 在线曲目暂不落库：歌词尝试音源脚本的 lyric 动作（聚合脚本普遍实现了
+    // 全平台 lyric，尽管协议上只对 local 源声明；失败/超时则静默无歌词）
     lyricsLines.value = null
     lyricsPlain.value = null
     lyricsWordLines.value = null
@@ -635,6 +658,7 @@ export const usePlayerStore = defineStore('player', () => {
     const stale = () => my !== onlineLoadSeq || current.value?.id !== t.id
     const quality = localStorage.getItem('lm.onlineQuality') ?? '320k'
     const resolveStart = Date.now()
+    void loadOnlineLyrics(t, my)
     try {
       const online = useOnlineSourcesStore()
       const { src, token, quality: resolvedQuality } = await online.trackSrc(t, quality)
@@ -1040,6 +1064,10 @@ export const usePlayerStore = defineStore('player', () => {
     api.setThumbbarAlbum(t?.albumId ?? null).catch(() => {})
   })
 
+  /** 在线曲目的封面代理 token（cover://online/{token}）；库曲目为 null。
+   *  PlayerBar / NowPlaying / 播放页封面组件按此接在线封面 */
+  const onlineCoverToken = computed(() => (isOnlineTrack(current.value) ? current.value.coverToken : null))
+
   /** 切换当前歌曲的喜欢状态（在线曲目不入库，不支持收藏） */
   function toggleFav() {
     const t = current.value
@@ -1166,5 +1194,6 @@ export const usePlayerStore = defineStore('player', () => {
     clearQueue,
     toggleFav,
     restore,
+    onlineCoverToken,
   }
 })

@@ -1,5 +1,6 @@
 import { computed, reactive, ref, watch } from 'vue'
 import { defineStore } from 'pinia'
+import { listen } from '@tauri-apps/api/event'
 import type { OnlineSourceInfo, OnlineTrack, SourceScript } from '@/types'
 import { api } from '@/api/commands'
 import { onlineCoverUrl, proxyRemoteUrl } from '@/api/scheme'
@@ -220,6 +221,13 @@ export const useOnlineSourcesStore = defineStore('onlineSources', () => {
 
   async function init() {
     if (scripts.value.length || worker) return
+    // 转码事件：无损（FLAC/Ogg）在线流首次播放时 Rust 侧下载+转码需数秒，
+    // toast 提示「转码中」避免用户以为卡死（keyed toast 原地更新）
+    void listen('online:transcode', (e) => {
+      if ((e.payload as { phase?: string } | undefined)?.phase === 'start') {
+        toast(tr('online.transcoding'), 'info', 'online-transcode')
+      }
+    })
     await reload()
   }
 
@@ -246,20 +254,25 @@ export const useOnlineSourcesStore = defineStore('onlineSources', () => {
     return qualitys[qualitys.length - 1] ?? '128k'
   }
 
-  function resolveViaWorker(scriptId: number, platform: string, quality: string, musicInfo: Record<string, unknown>): Promise<string> {
-    return new Promise<string>((resolve, reject) => {
+  /** 通用脚本请求：发 request 消息并等待回包（musicUrl / lyric 等共用） */
+  function requestViaWorker(scriptId: number, platform: string, action: string, info: Record<string, unknown>, timeoutMs = RESOLVE_TIMEOUT): Promise<unknown> {
+    return new Promise<unknown>((resolve, reject) => {
       const reqId = ++resolveSeq
       const timer = setTimeout(() => {
         pendingResolves.delete(reqId)
         reject(new Error(tr('online.resolveTimeout')))
-      }, RESOLVE_TIMEOUT)
-      pendingResolves.set(reqId, { resolve, reject, timer })
+      }, timeoutMs)
+      pendingResolves.set(reqId, {
+        resolve: (v) => resolve(v),
+        reject,
+        timer,
+      })
       // 关键：musicInfo 来自响应式队列（Vue 深度 reactive 的 Proxy），postMessage
       // 的结构化克隆**不能**克隆 Proxy——必须先净化成普通对象（2026-12-25 实录：
       // 不净化时每次解析都抛 "The object can not be cloned."，脚本根本收不到请求）
       let plainInfo: Record<string, unknown>
       try {
-        plainInfo = JSON.parse(JSON.stringify(musicInfo ?? {}))
+        plainInfo = JSON.parse(JSON.stringify(info ?? {}))
       } catch {
         clearTimeout(timer)
         pendingResolves.delete(reqId)
@@ -267,7 +280,7 @@ export const useOnlineSourcesStore = defineStore('onlineSources', () => {
         return
       }
       try {
-        worker?.postMessage({ type: 'request', reqId, scriptId, source: platform, action: 'musicUrl', info: { type: quality, musicInfo: plainInfo } })
+        worker?.postMessage({ type: 'request', reqId, scriptId, source: platform, action, info: plainInfo })
       } catch (err) {
         clearTimeout(timer)
         pendingResolves.delete(reqId)
@@ -293,14 +306,42 @@ export const useOnlineSourcesStore = defineStore('onlineSources', () => {
     if (cached && cached.expires > Date.now()) return { url: cached.url, quality }
     const existing = pendingByUrl.get(key)
     if (existing) return { url: await existing, quality }
-    const promise = resolveViaWorker(picked.scriptId, platform, quality, musicInfo)
-      .then((url) => {
+    const promise = requestViaWorker(picked.scriptId, platform, 'musicUrl', { type: quality, musicInfo })
+      .then((res) => {
+        const url = String(res)
         urlCache.set(key, { url, expires: Date.now() + URL_CACHE_TTL })
         return url
       })
       .finally(() => pendingByUrl.delete(key))
     pendingByUrl.set(key, promise)
     return { url: await promise, quality }
+  }
+
+  /**
+   * 歌词：尝试音源脚本的 lyric 动作。洛雪协议只对 local 源声明 lyric，
+   * 但聚合脚本普遍实现了全平台 lyric（未声明也会处理请求）；
+   * 脚本不支持/超时则返回 null（播放侧静默无歌词）。
+   */
+  async function resolveLyric(platform: string, musicInfo: Record<string, unknown>): Promise<{ lyric: string; tlyric: string | null; rlyric: string | null; lxlyric: string | null } | null> {
+    const picked = pickScript(platform)
+    if (!picked) return null
+    try {
+      const res = (await requestViaWorker(picked.scriptId, platform, 'lyric', { musicInfo }, 15_000)) as {
+        lyric?: unknown
+        tlyric?: unknown
+        rlyric?: unknown
+        lxlyric?: unknown
+      } | null
+      if (!res || typeof res.lyric !== 'string' || !res.lyric.length) return null
+      return {
+        lyric: res.lyric,
+        tlyric: typeof res.tlyric === 'string' ? res.tlyric : null,
+        rlyric: typeof res.rlyric === 'string' ? res.rlyric : null,
+        lxlyric: typeof res.lxlyric === 'string' ? res.lxlyric : null,
+      }
+    } catch {
+      return null
+    }
   }
 
   /** 在线曲目的完整可播 src（resolve + 登记）。token 交给调用方在切歌后释放 */
@@ -377,6 +418,7 @@ export const useOnlineSourcesStore = defineStore('onlineSources', () => {
     init,
     reload,
     resolveMusicUrl,
+    resolveLyric,
     trackSrc,
     coverToken,
     coverSrc,

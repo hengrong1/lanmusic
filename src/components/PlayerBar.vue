@@ -608,7 +608,7 @@ const theme = computed(() =>
         v-tooltip="props.nowPlayingOpen ? $t('player.collapseNowPlaying') : $t('player.expandNowPlaying')"
         @click="$emit('toggleNowPlaying')"
       >
-        <CoverImg :album-id="player.current?.albumId ?? null" class="h-12 w-12 shrink-0" rounded="rounded-lg" />
+        <CoverImg :album-id="player.current?.albumId ?? null" :online-token="player.onlineCoverToken" class="h-12 w-12 shrink-0" rounded="rounded-lg" />
         <!-- 悬停提示：展开 / 收起 -->
         <span
           class="absolute inset-0 hidden items-center justify-center rounded-lg bg-black/45 text-white group-hover:flex"
@@ -847,7 +847,7 @@ const theme = computed(() =>
                       :style="{ background: previewGlow }"
                     ></span>
                     <span class="relative aspect-square h-full shrink-0 overflow-hidden rounded-md">
-                      <CoverImg :album-id="player.current?.albumId ?? null" class="h-full w-full" rounded="rounded-md" />
+                      <CoverImg :album-id="player.current?.albumId ?? null" :online-token="player.onlineCoverToken" class="h-full w-full" rounded="rounded-md" />
                     </span>
                     <span class="relative flex min-w-0 flex-1 flex-col items-center gap-[3px] text-center leading-none">
                       <span class="w-full truncate text-[10px] font-semibold text-white">{{ previewTitle }}</span>
@@ -884,7 +884,7 @@ const theme = computed(() =>
                       :style="{ background: previewGlow }"
                     ></span>
                     <span class="relative aspect-square h-3/5 overflow-hidden rounded-md">
-                      <CoverImg :album-id="player.current?.albumId ?? null" class="h-full w-full" rounded="rounded-md" />
+                      <CoverImg :album-id="player.current?.albumId ?? null" :online-token="player.onlineCoverToken" class="h-full w-full" rounded="rounded-md" />
                     </span>
                     <span class="relative flex w-full flex-col items-center gap-[3px] text-center leading-none">
                       <span class="w-full truncate text-[9px] font-semibold text-white">{{ previewTitle }}</span>

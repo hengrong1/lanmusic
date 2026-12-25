@@ -48,6 +48,7 @@ export default {
     noRuntime: '音源脚本尚未就绪',
     noScriptForPlatform: '没有已启用的音源脚本支持该平台（{platform}）',
     playFailedReason: '「{title}」播放失败：{msg}',
+    transcoding: '无损转码中，首次播放需要几秒…',
     statusReady: '就绪',
     statusLoading: '加载中',
     statusError: '失败',

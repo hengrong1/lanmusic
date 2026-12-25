@@ -5,7 +5,7 @@ import { useAmbient } from '@/composables/useAmbient'
 import { useSkin, useSpectrumMode } from '@/composables/useSkin'
 import { reduceMotion } from '@/composables/useMotionPrefs'
 import { ensureAnalyser, readSpectrum } from '@/composables/useSpectrum'
-import { coverUrl } from '@/api/scheme'
+import { coverUrl, onlineCoverUrl } from '@/api/scheme'
 import CoverImg from '@/components/CoverImg.vue'
 
 const props = withDefaults(defineProps<{ maxSize?: number }>(), { maxSize: 340 })
@@ -26,7 +26,12 @@ const coverStyle = computed(() =>
 // ---- 氛围层：封面背后放大 + 模糊的同图光晕，垫出空间感（Apple Music 风）----
 // 低透明度 + 大模糊下，切歌时旧图消失/新图淡入的跳变几乎不可感知，单层淡入即可
 const ambientLoaded = ref(false)
-watch(() => player.current?.albumId, () => (ambientLoaded.value = false))
+/** 当前封面源（库曲目 = cover://album/{id}，在线曲目 = cover://online/{token}，无 = null） */
+const ambientSrc = computed(() => {
+  if (player.current?.albumId != null) return coverUrl(player.current.albumId)
+  return player.onlineCoverToken ? onlineCoverUrl(player.onlineCoverToken) : null
+})
+watch(ambientSrc, () => (ambientLoaded.value = false))
 
 // ---- 封面尺寸：恒为正方形，边长 = min(容器宽, 容器高, maxSize)，ResizeObserver 实测 ----
 // 不用 aspect-square + w-full/max-h 组合：宽高比失衡的容器（如上下布局）会把它压成矩形，
@@ -196,14 +201,10 @@ onBeforeUnmount(() => stopLoops())
         background: `radial-gradient(closest-side, ${palette.accentSoft}, transparent 75%)`,
       }"
     ></div>
-    <div
-      v-else-if="player.current?.albumId != null"
-      class="ambient-art pointer-events-none absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2"
-      :style="{ width: `${ambientSide}px`, height: `${ambientSide}px` }"
-    >
+    <div v-else-if="ambientSrc" class="ambient-art pointer-events-none absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2" :style="{ width: `${ambientSide}px`, height: `${ambientSide}px` }">
       <img
-        :key="player.current.albumId"
-        :src="coverUrl(player.current.albumId) ?? ''"
+        :key="ambientSrc"
+        :src="ambientSrc"
         alt=""
         class="h-full w-full object-cover transition-opacity duration-700"
         :class="ambientLoaded ? 'opacity-100' : 'opacity-0'"
@@ -221,6 +222,7 @@ onBeforeUnmount(() => stopLoops())
     ></canvas>
     <CoverImg
       :album-id="player.current?.albumId ?? null"
+      :online-token="player.onlineCoverToken"
       class="shrink-0"
       :rounded="circular ? 'rounded-full' : 'rounded-2xl'"
       :style="{ width: `${coverSide}px`, height: `${coverSide}px`, ...coverStyle }"

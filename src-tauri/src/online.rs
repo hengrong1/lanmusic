@@ -41,6 +41,9 @@ const SCRIPT_CAP: u64 = 2 * 1024 * 1024;
 /// 在线下载进度事件（200ms 节流；total=0 表示总量未知）
 pub const DOWNLOAD_PROGRESS_EVENT: &str = "online:download-progress";
 
+/// 无损在线流转码事件（phase=start/done，前端据此展示「转码中」反馈）
+pub const TRANSCODE_EVENT: &str = "online:transcode";
+
 fn encode_query(s: &str) -> String {
     percent_encoding::utf8_percent_encode(s, NON_ALPHANUMERIC).to_string()
 }

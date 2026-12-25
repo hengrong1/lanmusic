@@ -16,7 +16,7 @@ use tauri::http::header::{
     ACCEPT_RANGES, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE,
 };
 use tauri::http::{Request, Response, StatusCode};
-use tauri::{AppHandle, Manager, Runtime, UriSchemeContext, UriSchemeResponder};
+use tauri::{AppHandle, Emitter, Manager, Runtime, UriSchemeContext, UriSchemeResponder};
 
 use crate::network;
 
@@ -500,8 +500,18 @@ fn serve_remote_macos<R: Runtime>(
     if is_first_chunk && sniff_transcode {
         crate::online::mark_proxy_transcode(token);
         log::info!("music:// 在线流为 FLAC/Ogg（WKWebView 不可解码），全量下载并转码为 WAV: {token}");
+        // 转码需要数秒（下载 20MB+ + 解码）：通知前端展示「转码中」反馈
+        let _ = app.emit(crate::online::TRANSCODE_EVENT, serde_json::json!({ "phase": "start" }));
+        let t0 = std::time::Instant::now();
         return match crate::online::fetch_remote_full(&target.url, &target.headers) {
-            Ok(full) => crate::transcode::serve_transcoded(app, key, fingerprint, &full, range),
+            Ok(full) => {
+                let resp = crate::transcode::serve_transcoded(app, key, fingerprint, &full, range);
+                let _ = app.emit(
+                    crate::online::TRANSCODE_EVENT,
+                    serde_json::json!({ "phase": "done", "ms": t0.elapsed().as_millis() }),
+                );
+                resp
+            }
             Err(e) => {
                 // 转码下载失败：降级返回原始代理响应（大概率仍不可播，但不更糟）
                 log::warn!("music:// 在线转码全量下载失败: {e}");

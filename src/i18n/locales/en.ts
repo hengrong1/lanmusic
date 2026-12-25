@@ -48,6 +48,7 @@ export default {
     noRuntime: 'Source scripts are not ready yet',
     noScriptForPlatform: 'No enabled source script supports this platform ({platform})',
     playFailedReason: 'Failed to play "{title}": {msg}',
+    transcoding: 'Transcoding lossless audio — first play takes a few seconds…',
     statusReady: 'Ready',
     statusLoading: 'Loading',
     statusError: 'Failed',

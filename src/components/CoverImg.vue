@@ -1,9 +1,14 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { MusicNoteIcon as Music } from '@solar-icons/vue/linear/music-note'
-import { coverUrl } from '@/api/scheme'
+import { coverUrl, onlineCoverUrl } from '@/api/scheme'
 
-const props = defineProps<{ albumId: number | null | undefined; rounded?: string }>()
+const props = defineProps<{
+  albumId: number | null | undefined
+  /** 在线曲目封面代理 token（cover://online/{token}）；albumId 为空且 token 存在时生效 */
+  onlineToken?: string | null
+  rounded?: string
+}>()
 
 const failed = ref(false)
 const loaded = ref(false)
@@ -15,7 +20,11 @@ const loaded = ref(false)
 const prevSrc = ref<string | null>(null)
 let prevCleanup: ReturnType<typeof setTimeout> | undefined
 
-const src = computed(() => coverUrl(props.albumId))
+const src = computed(() => {
+  if (props.albumId != null) return coverUrl(props.albumId)
+  if (props.onlineToken) return onlineCoverUrl(props.onlineToken)
+  return null
+})
 const showFallback = computed(() => !src.value || failed.value)
 
 watch(src, (nv, ov) => {
