@@ -144,15 +144,26 @@ pub struct ScriptMeta {
 }
 
 /// 解析脚本头部块注释里的 `@name/@description/@author/@version/@homepage`。
-/// 仅认脚本开头第一段 `/** ... */` 块注释（与洛雪行为一致）。
+/// 仅认脚本开头第一段 `/** ... */` 块注释（与洛雪行为一致）；
+/// 兼容 `/*!`（保留注释惯例，实测豆包定制等聚合源均为此写法）。
 pub fn parse_script_meta(script: &str) -> ScriptMeta {
     let trimmed = script.trim_start();
-    let body = match trimmed.strip_prefix("/**") {
-        Some(rest) => match rest.find("*/") {
+    // `/**` 或 `/*!` 开头都算头部注释块
+    let header_start = if trimmed.starts_with("/**") {
+        3
+    } else if trimmed.starts_with("/*!") {
+        3
+    } else {
+        0
+    };
+    let body = if header_start > 0 {
+        let rest = &trimmed[header_start..];
+        match rest.find("*/") {
             Some(i) => &rest[..i],
             None => "",
-        },
-        None => "",
+        }
+    } else {
+        ""
     };
     // 行首容忍缩进与连续的注释星号；字段值支持 `@tag value` 与 `@tag: value`
     let field = |tag: &str| -> Option<String> {
@@ -1009,6 +1020,20 @@ on(EVENT_NAMES.request, () => { return Promise.reject(new Error('e')) })
         assert_eq!(v["C"], "");
         assert_eq!(v["N"], 123);
         assert_eq!(v["arr"][0]["K"], "v");
+    }
+
+    #[test]
+    fn parses_bang_comment_header() {
+        // 聚合音源惯用 /*! 保留注释头（如豆包定制 v11.11）
+        let script = r#"/*!
+ * @name 豆包定制[聚合音源]
+ * @description v11.11接口满编版
+ * @author 豆包定制
+ */
+const a = 1"#;
+        let meta = parse_script_meta(script);
+        assert_eq!(meta.name, "豆包定制[聚合音源]");
+        assert_eq!(meta.author.as_deref(), Some("豆包定制"));
     }
 
     #[test]

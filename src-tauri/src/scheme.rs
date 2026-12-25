@@ -494,6 +494,13 @@ fn proxy_send(
         return bad_gateway();
     };
     let status = resp.status();
+    // 在线音源排查关键观测：成功路径也要留痕（host + 状态 + 本次分块字节数），
+    // 否则「解析成功但播不出」时无法区分是代理没被请求还是远端返回了坏内容
+    let host = url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_string()))
+        .unwrap_or_else(|| "?".to_string());
+    log::info!("music:// 代理 {host} HTTP {status} (range={:?})", client_range.is_some());
     if !(status.is_success() || status == reqwest::StatusCode::PARTIAL_CONTENT) {
         // 429 = OpenList 的 WebDAV 认证失败锁定（按 IP 计次，锁 5 分钟）；
         // 5xx = 上游暂时故障。两者都属于「稍后再试」，回 503 而不是 404，

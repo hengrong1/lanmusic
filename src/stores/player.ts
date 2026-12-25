@@ -489,6 +489,22 @@ export const usePlayerStore = defineStore('player', () => {
   })
   audio.addEventListener('error', () => {
     if (!current.value) return
+    // 媒体错误观测：code 1=加载中止 2=网络错误 3=解码错误 4=源不支持；
+    // 在线曲目（负 id）播不出时重点看这里——解析成功但流失败/解码失败都在这层
+    const srcHost = (() => {
+      try {
+        return new URL(audio.src).host || audio.src.slice(0, 48)
+      } catch {
+        return audio.src.slice(0, 48)
+      }
+    })()
+    const mediaErr = audio.error as { code?: number; message?: string } | null
+    api
+      .frontendLog(
+        'error',
+        `[player] audio error code=${mediaErr?.code ?? '?'} (${mediaErr?.message ?? ''}) current=${isOnlineTrack(current.value) ? `online/${current.value.platform}/${current.value.songmid}` : `id=${current.value.id}`} srcHost=${srcHost}`,
+      )
+      .catch(() => {})
     resetPlaybackState()
     toast(tr('toast.playFailed', { title: current.value.title }), 'error')
     // 连续失败保护：连续失败达上限就停下，不再顺着队列一路请求
@@ -618,15 +634,24 @@ export const usePlayerStore = defineStore('player', () => {
     const my = ++onlineLoadSeq
     const stale = () => my !== onlineLoadSeq || current.value?.id !== t.id
     const quality = localStorage.getItem('lm.onlineQuality') ?? '320k'
+    const resolveStart = Date.now()
     try {
       const online = useOnlineSourcesStore()
-      const { src, token } = await online.trackSrc(t, quality)
+      const { src, token, quality: resolvedQuality } = await online.trackSrc(t, quality)
       if (stale()) {
         online.releaseToken(token)
         return
       }
       online.releaseToken(lastOnlineToken)
       lastOnlineToken = token
+      // 观测日志：区分「解析失败」与「解析成功但音频流失败」——
+      // 看到这条成功日志 + 无 music:// 代理日志 = 媒体引擎根本没来请求
+      api
+        .frontendLog(
+          'info',
+          `[online] 解析成功 ${t.platform}/${t.songmid} q=${resolvedQuality} (${Date.now() - resolveStart}ms)`,
+        )
+        .catch(() => {})
       // 归一化增益清零：在线曲目无 ReplayGain 数据
       setNormalizeGain(0, null, true)
       audio.src = src
