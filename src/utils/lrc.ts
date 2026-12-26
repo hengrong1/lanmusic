@@ -225,7 +225,7 @@ export function foldQrcSubLines(lines: QrcLine[]): QrcLine[] {
       } else if (prev.words.length > 1 && hasCjk(prev.text) !== hasCjk(text)) {
         // ② 两条逐字行同起点、其中一行全是拉丁字母 → 那是音译行
         if (hasCjk(text)) {
-          out.pop() // 音译在前、原文在后：音译整行挪到原文上
+          out.pop()
           line.transliteration = prev.text.trim()
           out.push(line)
         } else {
@@ -414,20 +414,65 @@ function subTimeTextMap(text?: string | null): Map<number, string> {
   return map
 }
 
-/** 逐字行 → 多标签 LRC 行：`[行起]词[词起]词...[行尾]` */
-function emitWordLine(l: QrcLine): string {
-  let s = fmtTagMs(l.startTime)
+/** 逐字行 → 多标签 LRC 行：`[行起]词[词起]词...[行尾]`；startMs 可覆盖首标签以与主行严格同起点 */
+function emitWordLine(l: QrcLine, startMs = l.startTime): string {
+  const shift = startMs - l.startTime
+  let s = fmtTagMs(startMs)
   l.words.forEach((w, i) => {
-    if (i > 0) s += fmtTagMs(w.startTime)
+    if (i > 0) s += fmtTagMs(Math.max(startMs, w.startTime + shift))
     s += w.word
   })
-  if (l.endTime && l.endTime > l.startTime) s += fmtTagMs(l.endTime)
+  // parseWordLrc 对单段词行会把 endTime 归一化成 nextStart，只有多段逐字行才带可靠行尾结束标签
+  if (l.words.length > 1 && l.endTime && l.endTime > l.startTime) s += fmtTagMs(l.endTime + shift)
   return s
 }
 
+/** 在候选时间轴里找最近且尚未使用的一条（避免多条主行抢同一条译文/罗马音） */
+function takeNearestEntry(
+  entries: [number, string][],
+  targetMs: number,
+  tolMs: number,
+  used: Set<number>,
+): [number, string] | null {
+  let bestIdx = -1
+  let bestDt = Number.POSITIVE_INFINITY
+  for (let i = 0; i < entries.length; i++) {
+    if (used.has(i)) continue
+    const dt = Math.abs(entries[i][0] - targetMs)
+    if (dt <= tolMs && dt < bestDt) {
+      bestDt = dt
+      bestIdx = i
+    }
+  }
+  if (bestIdx < 0) return null
+  used.add(bestIdx)
+  return entries[bestIdx]
+}
+
+export interface LyricBundleText {
+  lyric: string | null
+  trans: string | null
+  roma: string | null
+}
+
+/** 用平台接口结果补齐主歌词来源缺失的翻译/罗马音（主歌词来源自带的优先） */
+export function fillMissingLyricSubs(
+  primary: LyricBundleText,
+  fallback?: Partial<LyricBundleText> | null,
+): LyricBundleText {
+  const nonEmpty = (s?: string | null) => (s && s.trim() ? s : null)
+  return {
+    lyric: primary.lyric,
+    trans: nonEmpty(primary.trans) ?? nonEmpty(fallback?.trans),
+    roma: nonEmpty(primary.roma) ?? nonEmpty(fallback?.roma),
+  }
+}
+
 /** 组装外置 .lrc 内容：主歌词保留逐字（有则），罗马音/译文作为同起点副行。
- *  行级主歌词（kw/wy）只并入译文副行——行级解析的折叠逻辑无法区分拉丁罗马音，
- *  写进去会被当成独立歌词行。无法解析时原样返回主文本。 */
+ *  副行时间标签统一锚定主行起点（匹配容差可达 1.5s，但读回折叠阈值仅 120ms），
+ *  保证 sidecar 被本应用重新读取时能折叠回 transliteration/translation 而不变成独立行。
+ *  行级主歌词（kw/wy）只并入译文副行——行级解析的折叠逻辑无法区分拉丁罗马音。
+ *  无法解析时原样返回主文本。 */
 export function composeExternalLrc(
   main: string,
   subs?: { trans?: string | null; roma?: string | null },
@@ -436,44 +481,56 @@ export function composeExternalLrc(
   const TOL = 1500
   const word = parseWordLrc(main)
   if (word?.length) {
-    // 罗马音保留逐字时间轴（kg KRC 罗马音即逐字格式）；译文走行级文本映射
-    const romaLines = subs?.roma ? parseWordLrc(subs.roma) ?? [] : []
+    const romaLines = (subs?.roma ? parseWordLrc(subs.roma) ?? [] : []).filter((r) => r.text.trim())
     const transMap = subTimeTextMap(subs?.trans)
-    const out: string[] = []
-    let transCursor = 0
     const transEntries = [...transMap.entries()].sort((a, b) => a[0] - b[0])
+    const usedRoma = new Set<number>()
+    const usedTrans = new Set<number>()
+    const out: string[] = []
     for (const line of word) {
       if (!line.text.trim()) continue
-      const roma = romaLines.find((r) => r.text.trim() && Math.abs(r.startTime - line.startTime) <= TOL)
-      if (roma) out.push(emitWordLine(roma))
-      out.push(emitWordLine(line))
-      // 译文最近邻匹配（单调推进，防止两条主行抢同一条译文）
-      while (transCursor < transEntries.length && transEntries[transCursor][0] < line.startTime - TOL) transCursor++
-      let best: [number, string] | null = null
-      let bestDt = Number.POSITIVE_INFINITY
-      for (let i = transCursor; i < transEntries.length; i++) {
-        const dt = Math.abs(transEntries[i][0] - line.startTime)
-        if (transEntries[i][0] > line.startTime + TOL) break
-        if (dt < bestDt) {
-          bestDt = dt
-          best = transEntries[i]
+      let bestRomaIdx = -1
+      let bestRomaDt = Number.POSITIVE_INFINITY
+      romaLines.forEach((r, i) => {
+        if (usedRoma.has(i)) return
+        const dt = Math.abs(r.startTime - line.startTime)
+        if (dt <= TOL && dt < bestRomaDt) {
+          bestRomaDt = dt
+          bestRomaIdx = i
+        }
+      })
+      if (bestRomaIdx >= 0) {
+        usedRoma.add(bestRomaIdx)
+        const rl = romaLines[bestRomaIdx]
+        // 通用 LRC 折叠规则只能无损区分「双多段词 + CJK/拉丁互补」的逐字音译；
+        // 单段词罗马音若强行写出，读回时与「英文原文→中文译文」无法区分，会把主行错标成译文。
+        // 因此仅写出可无损往返的罗马音行，其余宁可省略罗马音也绝不串行。
+        if (
+          line.words.length > 1 &&
+          rl.words.length > 1 &&
+          hasCjk(line.text) !== hasCjk(rl.text)
+        ) {
+          out.push(emitWordLine(rl, line.startTime))
         }
       }
-      if (best) out.push(`${fmtTagMs(best[0])}${best[1]}`)
+      out.push(emitWordLine(line, line.startTime))
+      const best = takeNearestEntry(transEntries, line.startTime, TOL, usedTrans)
+      if (best && best[1] !== line.text.trim()) out.push(`${fmtTagMs(line.startTime)}${best[1]}`)
     }
     return out.length ? out.join('\n') + '\n' : main
   }
-  // 行级主歌词：译文并作同起点副行
+  // 行级主歌词：译文以主行起点写入并紧跟主行，读回时由 foldLrcTranslations 折叠
   const { lines, synced } = parseLrc(main)
   if (synced && lines.length) {
     const transMap = subTimeTextMap(subs?.trans)
+    const entries = [...transMap.entries()].sort((a, b) => a[0] - b[0])
+    const used = new Set<number>()
     const out: string[] = []
     for (const l of lines) {
       const ms = Math.round(l.time * 1000)
       out.push(`${fmtTagMs(ms)}${l.text}`)
-      const entries = [...transMap.entries()].sort((a, b) => Math.abs(a[0] - ms) - Math.abs(b[0] - ms))
-      const hit = entries.find(([t]) => Math.abs(t - ms) <= TOL)
-      if (hit && l.text.trim()) out.push(`${fmtTagMs(hit[0])}${hit[1]}`)
+      const hit = l.text.trim() ? takeNearestEntry(entries, ms, TOL, used) : null
+      if (hit && hit[1] !== l.text.trim()) out.push(`${fmtTagMs(ms)}${hit[1]}`)
     }
     return out.join('\n') + '\n'
   }

@@ -29,6 +29,8 @@ import type { SelectOption } from '@/components/ui'
 import type { OnlineSearchResult, OnlineTrack } from '@/types'
 import { isOnlineTrack } from '@/types'
 import { composeExternalLrc, wordLrcToLineLrc } from '@/utils/lrc'
+import { fetchPreferredOnlineLyric } from '@/utils/onlineLyricChain'
+import { stableOnlineTrackId } from '@/utils/onlineTrackId'
 
 const { t } = useI18n()
 const player = usePlayerStore()
@@ -162,24 +164,13 @@ function toQueueTrack(r: ResultRow, id: number): OnlineTrack {
   }
 }
 
-let seq = -1
-// id 分配：会话内按结果行分配稳定负数 id（重复搜索同一行复用同一 id，队列判重才生效）
-const rowIds = new Map<string, number>()
-function idFor(key: string): number {
-  let id = rowIds.get(key)
-  if (id === undefined) {
-    id = --seq
-    rowIds.set(key, id)
-  }
-  return id
-}
-
+// id 分配：模块级会话单例分配稳定负数 id（视图卸载重进也不会与队列中旧曲目撞号）
 function queueTracks(): OnlineTrack[] {
-  return results.value.map((r) => toQueueTrack(r, idFor(`${r.platform}:${r.songmid}`)))
+  return results.value.map((r) => toQueueTrack(r, stableOnlineTrackId(r.platform, r.songmid)))
 }
 
 function enqueueRow(r: ResultRow) {
-  player.enqueue(toQueueTrack(r, idFor(`${r.platform}:${r.songmid}`)))
+  player.enqueue(toQueueTrack(r, stableOnlineTrackId(r.platform, r.songmid)))
 }
 
 function playRow(i: number) {
@@ -223,21 +214,12 @@ function openDownloadMenu(r: ResultRow, e: MouseEvent) {
   dlMenu.value = { x: rect.left, y: rect.bottom + 2, row: r }
 }
 
-/** 取歌词（脚本 lyric → 平台公开接口回退），带翻译/罗马音；失败静默 */
+/** 取歌词：与播放端共用同一取词链（kg/tx 内置逐字优先 + 平台接口补齐翻译/罗马音） */
 async function fetchLyricForDownload(r: ResultRow): Promise<LyricBundle> {
-  try {
-    const s = await online.resolveLyric(r.platform, r.musicInfo)
-    if (s?.lyric) return { lyric: s.lyric, trans: s.tlyric, roma: s.rlyric }
-  } catch {
-    /* 脚本不支持 */
-  }
-  try {
-    const res = await api.onlineLyric(r.platform, r.songmid)
-    if (res?.lyric) return { lyric: res.lyric, trans: res.trans, roma: res.roma }
-  } catch {
-    /* 接口不可用 */
-  }
-  return { lyric: null, trans: null, roma: null }
+  return fetchPreferredOnlineLyric(r.platform, {
+    builtin: () => api.onlineLyric(r.platform, r.songmid),
+    script: () => online.resolveLyric(r.platform, r.musicInfo),
+  })
 }
 
 /** 拼接目录与文件名（兼容 Windows 反斜杠路径；去掉目录尾部多余分隔符） */

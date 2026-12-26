@@ -9,8 +9,9 @@
  * - 脚本的 HTTP 请求经主线程转发给 Rust（online_proxy_http），规避跨域
  *
  * 安全边界：
- * - Worker 内无 DOM / localStorage / Tauri IPC；fetch/XHR/WebSocket/CacheStorage
- *   等原生网络 API 在启动时移除，脚本的常规 HTTP 只能经 lx.request 走宿主转发
+ * - Worker 内无 DOM / localStorage / Tauri IPC；fetch/XHR/WebSocket/importScripts/
+ *   CacheStorage 等原生网络 API 在启动时以不可配置自有属性覆盖为 undefined，
+ *   脚本的常规 HTTP 只能经 lx.request 走宿主转发
  * - 已知缺口：动态 import() 走模块加载通道、eval 走脚本编译通道，均不经过被
  *   移除的 fetch——恶意脚本理论上可借此加载远程 JS 再执行（新代码仍受上述
  *   已删 API 约束、无直接触网能力，但可复用 lx.request 桥发任意请求）。彻底
@@ -32,12 +33,20 @@
  */
 
 // ---------------------------------------------------------------- 沙箱加固：移除脚本可直接触网的原生 API
+// 注意：fetch / importScripts / indexedDB 等继承自原型链（部分并非实例自有属性），
+// `delete self[key]` 会静默无效。必须在 globalThis 上定义不可配置的自有值属性覆盖原型，
+// 脚本内直接调用 fetch()/importScripts() 才会抛错而不是绕过宿主网络桥直连。
 for (const key of ['fetch', 'XMLHttpRequest', 'WebSocket', 'importScripts', 'Worker', 'SharedWorker', 'EventSource', 'Notification', 'indexedDB', 'caches']) {
   try {
-    // @ts-expect-error 动态移除 worker 全局
-    delete self[key]
+    Object.defineProperty(globalThis, key, { value: undefined, writable: false, configurable: false })
   } catch {
-    /* ignore */
+    try {
+      // 兜底：属性可写但 defineProperty 受限时至少改成 undefined
+      // @ts-expect-error 动态覆盖 worker 全局
+      self[key] = undefined
+    } catch {
+      /* ignore */
+    }
   }
 }
 
@@ -849,6 +858,12 @@ interface ScriptInstance {
   inited: boolean
   updateAlertShown: boolean
   meta: WorkerMeta
+  /** 本实例的 lx API（请求 handler 执行前重新绑定全局 lx，支持异步 handler 动态引用） */
+  api?: unknown
+  /** 已校验通过的 inited 载荷：暂不对外发送，等 activeScripts 注册后再发，消除就绪竞态 */
+  initData?: { sources: unknown; openDevTools: boolean }
+  /** 通知 handleLoad 脚本已调用 send(inited)，替代 50ms 轮询 */
+  notifyInited?: () => void
 }
 
 const EVENT_NAMES = { request: 'request', inited: 'inited', updateAlert: 'updateAlert' } as const
@@ -939,21 +954,23 @@ function createLxApi(instance: ScriptInstance) {
       return new Promise<void>((resolve, reject) => {
         if (eventName === EVENT_NAMES.inited) {
           if (instance.inited) return reject(new Error('Script is inited'))
-          instance.inited = true
+          const rawSources = datas?.sources
+          if (!datas || typeof rawSources !== 'object' || rawSources === null) {
+            return reject(new Error('Missing required parameter init info'))
+          }
           // sources 先做一次 JSON 净化：脚本上报对象里若混入函数等不可克隆值，
           // postMessage 会抛 DataCloneError 直接炸掉脚本装载
           let sources: unknown = {}
           try {
-            sources = JSON.parse(JSON.stringify(datas?.sources ?? {}))
+            sources = JSON.parse(JSON.stringify(rawSources))
           } catch {
             sources = {}
           }
-          post({
-            type: 'inited',
-            scriptId: instance.scriptId,
-            sources,
-            openDevTools: datas?.openDevTools === true,
-          })
+          // 此处不向主线程发 inited：主线程一收到就会标记 ready 并可能立刻派请求。
+          // 先存起来并唤醒 handleLoad，由它完成 activeScripts.set 后再发出。
+          instance.initData = { sources, openDevTools: datas.openDevTools === true }
+          instance.inited = true
+          instance.notifyInited?.()
           resolve()
         } else if (eventName === EVENT_NAMES.updateAlert) {
           if (pendingAlert()) throw new Error('updateAlert 每次运行脚本只能调用一次')
@@ -968,7 +985,7 @@ function createLxApi(instance: ScriptInstance) {
           })
           resolve()
         } else {
-          reject(new Error('Unknown event name: ' + eventName))
+          reject(new Error('The event is not supported: ' + eventName))
         }
       })
     },
@@ -1036,7 +1053,10 @@ function createLxApi(instance: ScriptInstance) {
           method: typeof o.method === 'string' ? o.method : 'GET',
           headers,
           body,
-          timeout: typeof o.timeout === 'number' ? Math.min(o.timeout, 60000) : null,
+          timeout:
+            typeof o.timeout === 'number' && Number.isFinite(o.timeout) && o.timeout > 0
+              ? Math.min(o.timeout, 60000)
+              : 60000,
         },
       })
       httpCallbacks.set(httpId, callback)
@@ -1161,38 +1181,69 @@ function serializeFormEntries(form: unknown): { key: string; text?: string; b64?
 let loadChain: Promise<void> = Promise.resolve()
 
 async function handleLoad(scriptId: number, script: string, meta: WorkerMeta): Promise<void> {
-  const instance: ScriptInstance = { scriptId, requestHandler: null, inited: false, updateAlertShown: false, meta }
+  let notifyInited!: () => void
+  const initDone = new Promise<void>((resolve) => {
+    notifyInited = resolve
+  })
+  const instance: ScriptInstance = {
+    scriptId,
+    requestHandler: null,
+    inited: false,
+    updateAlertShown: false,
+    meta,
+    notifyInited,
+  }
   instance.meta = { ...meta, rawScript: script }
   const api = createLxApi(instance)
-  const g = self as unknown as { lx?: unknown; window?: unknown }
+  instance.api = api
+  const g = self as unknown as { lx?: unknown; window?: { lx?: unknown } | undefined }
   const prevLx = g.lx
   const prevWindow = g.window
   g.lx = api
   g.window = { lx: api } // 兼容个别写 window.lx 的脚本
+  const failLoad = (message: string) => {
+    activeScripts.delete(scriptId)
+    if (g.lx === api) {
+      g.lx = prevLx
+      g.window = prevWindow
+    }
+    post({ type: 'load-error', scriptId, message })
+  }
   try {
-    // Function 包装：const/var 声明留在脚本自己的作用域（多脚本不互相冲突），globalThis.lx 指向本脚本 API
+    // Function 包装：const/var 声明留在脚本自己的作用域，运行期 globalThis.lx 指向本脚本 API
     const fn = new Function('globalThis', 'self', 'window', 'document', 'navigator', 'location', 'localStorage', script)
     fn(self, self, g.window, undefined, undefined, undefined, undefined)
   } catch (err) {
-    post({ type: 'load-error', scriptId, message: err instanceof Error ? err.message : String(err) })
-    g.lx = prevLx
-    g.window = prevWindow
-    activeScripts.delete(scriptId)
+    if (!instance.inited) {
+      failLoad(err instanceof Error ? err.message : String(err))
+      return
+    }
+  }
+  // 等待 inited（洛雪无超时上限，这里给 30s 防呆；事件通知而非轮询）
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const initedOk = await Promise.race([
+    initDone.then(() => true),
+    new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(false), 30000)
+    }),
+  ]).finally(() => {
+    if (timer !== undefined) clearTimeout(timer)
+  })
+  if (!initedOk || !instance.inited) {
+    failLoad('脚本初始化超时（未发送 inited 事件）')
     return
   }
-  // 等待 inited（洛雪无超时上限，这里给 30s 防呆）
-  const deadline = Date.now() + 30000
-  while (!instance.inited && Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 50))
-  }
-  if (!instance.inited) {
-    post({ type: 'load-error', scriptId, message: '脚本初始化超时（未发送 inited 事件）' })
-    activeScripts.delete(scriptId)
-  } else {
-    activeScripts.set(scriptId, instance)
-  }
-  g.lx = prevLx
-  g.window = prevWindow
+  // 关键顺序：先注册 handler 实例，再通知主线程 ready。主线程收到 ready 后立刻发来的
+  // request 就一定能命中 activeScripts；同时保留全局 lx 绑定供脚本异步回调动态引用。
+  activeScripts.set(scriptId, instance)
+  g.lx = api
+  g.window = { lx: api }
+  post({
+    type: 'inited',
+    scriptId: instance.scriptId,
+    sources: instance.initData?.sources ?? {},
+    openDevTools: instance.initData?.openDevTools === true,
+  })
 }
 
 /** 深净化为可结构化克隆的普通对象（脚本返回值/上报值可能带函数、Proxy 等） */
@@ -1223,6 +1274,11 @@ function handleAppRequest(reqId: number, scriptId: number, source: string, actio
     return
   }
   try {
+    // 重新绑定本脚本 lx 引用：脚本 handler 内可能在 await 之后通过全局 lx 调 utils/request
+    const g = self as unknown as { lx?: unknown; window?: { lx?: unknown } }
+    g.lx = instance.api
+    if (g.window) g.window.lx = instance.api
+    else g.window = { lx: instance.api }
     const ret = instance.requestHandler({ source, action, info })
     Promise.resolve(ret)
       .then((res) => {

@@ -11,6 +11,7 @@ import type {
   Track,
   TrackQuery,
 } from '@/types'
+import { isOnlineTrack } from '@/types'
 import { api } from '@/api/commands'
 import { toast } from '@/composables/useToast'
 import { t as tr } from '@/i18n/translate'
@@ -203,7 +204,7 @@ export const useLibraryStore = defineStore('library', () => {
     await Promise.all([loadSources(), loadStats(), loadTracks()])
     // 移除来源后，检查当前播放的歌曲是否还存在（可能被级联删除）
     const player = usePlayerStore()
-    if (player.current) {
+    if (player.current && !isOnlineTrack(player.current)) {
       const stillExists = await api.getTrack(player.current.id).catch(() => null)
       if (!stillExists) {
         player.clearQueue()

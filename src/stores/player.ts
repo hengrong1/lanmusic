@@ -20,6 +20,8 @@ import {
 } from '@/utils/lrc'
 import { looksBinaryish, looksLikeHexQrc, qrcToLrcLines } from '@/utils/qrc'
 import { insertNextAfter } from '@/utils/queue'
+import { selectRestoredLocalQueue } from '@/utils/queueRestore'
+import { fetchPreferredOnlineLyric } from '@/utils/onlineLyricChain'
 import { applyPowerGuard } from '@/composables/usePowerGuard'
 import { consumeSleepStop } from '@/composables/useSleepTimer'
 import {
@@ -270,7 +272,16 @@ export const usePlayerStore = defineStore('player', () => {
   /** 当前曲目歌词按最新设置重新加载（歌词来源优先级等设置变更后调用） */
   function reloadLyrics() {
     const t = current.value
-    if (t) void loadLyrics(t)
+    if (!t) return
+    if (isOnlineTrack(t)) {
+      lyricsLines.value = null
+      lyricsPlain.value = null
+      lyricsWordLines.value = null
+      lyricsUnsupported.value = false
+      void loadOnlineLyrics(t, onlineLoadSeq)
+      return
+    }
+    void loadLyrics(t)
   }
 
   /** 重新搜索/重载当前曲目歌词（播放页手动操作）：
@@ -606,6 +617,7 @@ export const usePlayerStore = defineStore('player', () => {
     playing.value = true
     endHandled = false // 新曲开始 / 单曲重播：解除结束处理锁
     buffering.value = false
+    onlineLoadPending = false
     onlineSrcLoading.value = false
     errorStreak = 0
     // 上下文可能在暂停期间被系统中断（WebKit interrupted 态）：出声瞬间拉起一次，
@@ -621,7 +633,9 @@ export const usePlayerStore = defineStore('player', () => {
   })
   audio.addEventListener('pause', () => {
     playing.value = false
-    onlineSrcLoading.value = false
+    // 换在线歌解析前对旧 audio 的 pause 事件可能在新加载开始后才派发：
+    // 若正处于新的在线解析/转码期，不能误把新加载的 spinner 关掉。
+    if (!onlineLoadPending) onlineSrcLoading.value = false
     flushListen(true) // 暂停即结算本片段（恢复后另起一条流水）
   })
   audio.addEventListener('waiting', () => {
@@ -689,15 +703,20 @@ export const usePlayerStore = defineStore('player', () => {
   function requestPlay() {
     buffering.value = true
     playStartTick = performance.now() // 播放启动延迟统计起点
+    const failPlay = () => {
+      buffering.value = false
+      onlineLoadPending = false
+      onlineSrcLoading.value = false
+    }
     const attempt = () => {
       audio.play()?.catch((e: unknown) => {
         if ((e as DOMException | undefined)?.name === 'AbortError') return
         if (audio.readyState >= 2) {
-          void audio.play().catch(() => (buffering.value = false))
+          void audio.play().catch(failPlay)
         } else {
           const retry = () => {
             pendingCanplayRetry = null
-            void audio.play().catch(() => (buffering.value = false))
+            void audio.play().catch(failPlay)
           }
           pendingCanplayRetry = retry
           audio.addEventListener('canplay', retry, { once: true })
@@ -713,6 +732,10 @@ export const usePlayerStore = defineStore('player', () => {
       void loadOnline(t, autoplay)
       return
     }
+    // 切到本地曲目立即作废任何尚未完成的在线直链解析/转码加载状态
+    ++onlineLoadSeq
+    onlineLoadPending = false
+    onlineSrcLoading.value = false
     const doLoad = () => {
       // 换曲：结算上一首未落库的收听尾巴，并切换心跳归属
       flushListen(true)
@@ -722,6 +745,7 @@ export const usePlayerStore = defineStore('player', () => {
       listenTrackId = t.id
       listenSeconds = 0
       lastListenTick = performance.now()
+      releaseLastOnlineToken()
       audio.src = trackStreamUrl(t.id)
       // 归一化增益必须与换源同一时刻切换（瞬跳）：此刻旧曲已切断、新曲还没出声。
       // 若跟着 current 的 watch 走，会早于换源 600ms 生效——而那 600ms 里旧曲正在淡出，
@@ -766,8 +790,17 @@ export const usePlayerStore = defineStore('player', () => {
    *  不依赖 buffering（转码期间媒体引擎拿不到数据，中间事件可能在出声前
    *  把 buffering 关掉——实测转码时旋转图标会提前消失） */
   const onlineSrcLoading = ref(false)
+  /** 当前是否正处于在线直链解析/转码加载中（区分旧曲延迟到达的 pause 事件与用户主动取消） */
+  let onlineLoadPending = false
   /** 当前在线曲目的代理 token：换源成功后释放上一条，防 Rust 注册表无限增长 */
   let lastOnlineToken: string | null = null
+
+  function releaseLastOnlineToken() {
+    if (lastOnlineToken) {
+      useOnlineSourcesStore().releaseToken(lastOnlineToken)
+      lastOnlineToken = null
+    }
+  }
 
   /** 在线曲目歌词：
    *  - kg（KRC）/ tx（QRC）：内置逐字歌词优先（含译文/罗马音，严格优于脚本的行级），拿不到再回脚本；
@@ -776,39 +809,26 @@ export const usePlayerStore = defineStore('player', () => {
     lyricsLoading.value = true
     try {
       const online = useOnlineSourcesStore()
-      let raw: string | null | undefined
-      let subs: { trans?: string | null; roma?: string | null } | undefined
-      // ① 内置逐字歌词优先（kg KRC / tx QRC）：脚本歌词普遍只有行级，会遮蔽逐字效果
-      if (t.platform === 'kg' || t.platform === 'tx') {
-        const res = await api.onlineLyric(t.platform, t.songmid).catch(() => null)
-        if (seq !== onlineLoadSeq || current.value?.id !== t.id) return
-        if (res?.lyric) {
-          raw = res.lyric
-          subs = { trans: res.trans, roma: res.roma }
-        }
-      }
-      // ② 音源脚本 lyric 动作（协议带 tlyric 翻译 / rlyric 罗马音，脚本实现才有值）
-      if (!raw) {
-        const scriptRes = await online.resolveLyric(t.platform, t.musicInfo).catch(() => null)
-        if (seq !== onlineLoadSeq || current.value?.id !== t.id) return
-        if (scriptRes?.lyric) {
-          raw = scriptRes.lyric
-          subs = { trans: scriptRes.tlyric, roma: scriptRes.rlyric }
-        }
-      }
-      // ③ 回退平台公开接口（kw/wy 行级 + kg KRC / tx QRC 逐字，Rust 侧已解析出翻译/罗马音）
-      if (!raw) {
-        const res = await api.onlineLyric(t.platform, t.songmid).catch(() => null)
-        if (seq !== onlineLoadSeq || current.value?.id !== t.id) return
-        raw = res?.lyric ?? null
-        subs = res ? { trans: res.trans, roma: res.roma } : undefined
-      }
-      if (!raw) return
-      await applyLyricRaw(raw, () => seq !== onlineLoadSeq || current.value?.id !== t.id, subs)
+      const stale = () => seq !== onlineLoadSeq || current.value?.id !== t.id
+      // 与下载共用的取词优先级：kg/tx 内置逐字优先，其余先脚本；脚本缺副歌词时平台接口补齐
+      const bundle = await fetchPreferredOnlineLyric(
+        t.platform,
+        {
+          builtin: () => api.onlineLyric(t.platform, t.songmid),
+          script: () => online.resolveLyric(t.platform, t.musicInfo),
+        },
+        stale,
+      )
+      if (stale() || !bundle.lyric) return
+      await applyLyricRaw(
+        bundle.lyric,
+        stale,
+        { trans: bundle.trans, roma: bundle.roma },
+      )
     } catch {
       /* 脚本/接口都不支持：静默无歌词 */
     } finally {
-      if (seq === onlineLoadSeq) lyricsLoading.value = false
+      if (seq === onlineLoadSeq && current.value?.id === t.id) lyricsLoading.value = false
     }
   }
 
@@ -855,6 +875,8 @@ export const usePlayerStore = defineStore('player', () => {
     // 解析失败更要停——UI 已切到新曲、旧曲还在响 = 「标题/封面是新歌、放出来的是别的歌」
     cancelFade()
     if (!audio.paused) audio.pause()
+    onlineLoadPending = true
+    onlineSrcLoading.value = true
     position.value = 0
     duration.value = t.duration ?? 0
     // 在线曲目不落库：歌词按 loadOnlineLyrics 的优先级（kg 内置 KRC 逐字优先，
@@ -894,10 +916,18 @@ export const usePlayerStore = defineStore('player', () => {
       setNormalizeGain(0, null, true)
       audio.src = src
       if (autoplay) {
+        onlineLoadPending = true
+        buffering.value = true
+        onlineSrcLoading.value = true
         timelineVolume = 0
         applyOutput()
         requestPlay()
         fadeIn()
+      } else {
+        // 暂停态预载下一首：只准备 src 与歌词，保持播放/加载按钮静止
+        onlineLoadPending = false
+        buffering.value = false
+        onlineSrcLoading.value = false
       }
     } catch (err) {
       if (stale()) return
@@ -946,6 +976,14 @@ export const usePlayerStore = defineStore('player', () => {
       fadeIn()
       return
     }
+    // 在线解析/转码期间（尚未出声）：点击旋转加载按钮 = 取消本次在线加载并回到暂停态；
+    // 旧异步解析完成后会因 onlineLoadSeq 变化判定 stale 并释放新 token。
+    if (onlineLoadPending && isOnlineTrack(current.value)) {
+      ++onlineLoadSeq
+      onlineLoadPending = false
+      resetPlaybackState()
+      return
+    }
     if (audio.paused) {
       // 解析失败/清场后元素无 src：按播放 = 对当前曲重新解析一次（而不是把
       // 旧地址再放一遍——那是「播的是别的歌」的另一个来源）
@@ -969,6 +1007,8 @@ export const usePlayerStore = defineStore('player', () => {
     // playing 先行置 false：按钮立即变「播放」图标，不等 600ms 淡出结束的
     // pause 事件（连点第二下命中上面的淡出分支即可续播）
     playing.value = false
+    onlineLoadPending = false
+    onlineSrcLoading.value = false
     fadeOut(() => {
       cancelCanplayRetry()
       localStorage.setItem(LS.lastPos, String(audio.currentTime))
@@ -1115,6 +1155,7 @@ export const usePlayerStore = defineStore('player', () => {
   function resetPlaybackState() {
     cancelFade()
     cancelCanplayRetry()
+    onlineLoadPending = false
     audio.pause()
     audio.removeAttribute('src')
     try {
@@ -1122,6 +1163,7 @@ export const usePlayerStore = defineStore('player', () => {
     } catch {
       /* ignore */
     }
+    releaseLastOnlineToken()
     position.value = 0
     duration.value = 0
     buffering.value = false
@@ -1179,6 +1221,7 @@ export const usePlayerStore = defineStore('player', () => {
       // 之前暂停则保持暂停（预载 src，播放键可直接续播）。
       if (index.value >= queue.value.length) index.value = queue.value.length - 1
       const wasPlaying = !audio.paused
+      ++onlineLoadSeq // 作废被移除曲目的任何挂起在线解析
       cancelFade()
       audio.pause()
       resetPlaybackState()
@@ -1190,6 +1233,9 @@ export const usePlayerStore = defineStore('player', () => {
       if (next) {
         if (wasPlaying) {
           load(next)
+        } else if (isOnlineTrack(next)) {
+          // 下一首是在线曲目：绝不能拼 trackStreamUrl(负 id)，走在线预载（解析 src + 歌词，不自动播）
+          void loadOnline(next, false)
         } else {
           audio.src = trackStreamUrl(next.id)
           setNormalizeGain(next.rgTrackGain ?? 0, next.rgTrackPeak ?? null, true)
@@ -1207,9 +1253,27 @@ export const usePlayerStore = defineStore('player', () => {
   function clearQueue() {
     queue.value = []
     index.value = -1
+    ++onlineLoadSeq // 作废挂起在线解析，防迟到的 token 写回
+    ++lyricsSeq
+    cancelFade()
+    cancelCanplayRetry()
+    onlineLoadPending = false
     audio.pause()
     audio.removeAttribute('src')
+    try {
+      audio.load()
+    } catch {
+      /* ignore */
+    }
+    releaseLastOnlineToken()
     setNormalizeGain(0, null, true)
+    lyricsLines.value = null
+    lyricsPlain.value = null
+    lyricsWordLines.value = null
+    lyricsUnsupported.value = false
+    lyricsLoading.value = false
+    buffering.value = false
+    onlineSrcLoading.value = false
     playing.value = false
     position.value = 0
     duration.value = 0
@@ -1266,6 +1330,7 @@ export const usePlayerStore = defineStore('player', () => {
 
   /** 后台自动分析某曲目的响度：完成后落库，并（若仍是当前曲目）应用到播放 */
   async function runAutoLoudness(t: Track) {
+    if (isOnlineTrack(t)) return
     autoLoudnessBusy = true
     try {
       const r = await analyzeTrackLoudness(t.id, t.duration)
@@ -1296,7 +1361,7 @@ export const usePlayerStore = defineStore('player', () => {
       clearTimeout(autoLoudnessTimer)
       autoLoudnessTimer = undefined
     }
-    if (!t || !normEnabled.value || t.rgTrackGain != null || autoLoudnessFailed.has(t.id)) {
+    if (!t || isOnlineTrack(t) || !normEnabled.value || t.rgTrackGain != null || autoLoudnessFailed.has(t.id)) {
       autoLoudnessPending = null
       return
     }
@@ -1397,12 +1462,16 @@ export const usePlayerStore = defineStore('player', () => {
     const raw = localStorage.getItem(LS.queue)
     if (raw) {
       try {
-        const snap = JSON.parse(raw) as { ids?: number[]; index?: number }
+        const snap = JSON.parse(raw) as { ids?: unknown[]; index?: number }
         if (Array.isArray(snap.ids) && snap.ids.length) {
-          const fetched = await api.getTracksByIds(snap.ids).catch(() => [] as Track[])
-          const byId = new Map(fetched.map((t) => [t.id, t]))
-          tracks = snap.ids.map((id) => byId.get(id)).filter((t): t is Track => !!t)
-          startIndex = Math.min(Math.max(0, snap.index ?? 0), Math.max(0, tracks.length - 1))
+          // 负 ID 为会话级在线曲目（重启不恢复），只把正整数本地 ID 发给后端查询
+          const localIds = [...new Set(snap.ids.filter((id): id is number => typeof id === 'number' && id > 0))]
+          const fetched = localIds.length
+            ? await api.getTracksByIds(localIds).catch(() => [] as Track[])
+            : []
+          const restored = selectRestoredLocalQueue(snap.ids, snap.index, fetched)
+          tracks = restored.tracks
+          startIndex = restored.startIndex
         }
       } catch {
         /* 快照损坏，走兜底 */

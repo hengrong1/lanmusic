@@ -1,0 +1,65 @@
+import { fillMissingLyricSubs, type LyricBundleText } from './lrc.ts'
+
+export interface OnlineLyricFetchers {
+  /** 内置平台接口（kg KRC 逐字 / tx QRC 逐字 / kw / wy 公开接口） */
+  builtin: () => Promise<LyricBundleText | null>
+  /** 音源脚本 lyric 动作 */
+  script: () => Promise<{ lyric?: unknown; tlyric?: unknown; rlyric?: unknown } | null>
+}
+
+const nonEmpty = (v: unknown): string | null =>
+  typeof v === 'string' && v.trim() ? v : null
+
+/**
+ * 播放与下载共用的在线歌词取词链：
+ * - kg / tx：内置 KRC/QRC 逐字歌词优先（脚本普遍只有行级）；
+ * - 其余平台：脚本 lyric 优先；
+ * - 使用脚本主歌词但缺翻译/罗马音时，用内置平台接口结果补齐；
+ * - 单次调用内 builtin 请求最多发一次（即使 kg/tx 第①步失败、第③步回退也复用缓存 Promise）；
+ * - shouldStop（如切歌后）为 true 时提前中止后续步骤并返回空结果。
+ */
+export async function fetchPreferredOnlineLyric(
+  platform: string,
+  fetchers: OnlineLyricFetchers,
+  shouldStop: () => boolean = () => false,
+): Promise<LyricBundleText> {
+  let builtinPromise: Promise<LyricBundleText | null> | undefined
+  const getBuiltin = (): Promise<LyricBundleText | null> => {
+    if (!builtinPromise) {
+      builtinPromise = Promise.resolve()
+        .then(() => fetchers.builtin())
+        .catch(() => null)
+    }
+    return builtinPromise
+  }
+
+  const empty = (): LyricBundleText => ({ lyric: null, trans: null, roma: null })
+
+  if (shouldStop()) return empty()
+  if (platform === 'kg' || platform === 'tx') {
+    const b = await getBuiltin()
+    if (shouldStop()) return empty()
+    if (b?.lyric) return { lyric: b.lyric, trans: b.trans ?? null, roma: b.roma ?? null }
+  }
+
+  const s = await Promise.resolve()
+    .then(() => fetchers.script())
+    .catch(() => null)
+  if (shouldStop()) return empty()
+  const scriptLyric = nonEmpty(s?.lyric)
+  if (scriptLyric) {
+    const scriptT = nonEmpty(s?.tlyric)
+    const scriptR = nonEmpty(s?.rlyric)
+    const b = scriptT && scriptR ? null : await getBuiltin()
+    if (shouldStop()) return empty()
+    return fillMissingLyricSubs({ lyric: scriptLyric, trans: scriptT, roma: scriptR }, b)
+  }
+
+  const b = await getBuiltin()
+  if (shouldStop()) return empty()
+  return {
+    lyric: b?.lyric ?? null,
+    trans: b?.trans ?? null,
+    roma: b?.roma ?? null,
+  }
+}

@@ -3600,7 +3600,9 @@ pub fn get_mv_url(
 // ---------------------------------------------------------------- 在线音源（洛雪协议兼容，见 online.rs）
 
 #[tauri::command]
-pub fn source_script_list(state: State<'_, AppState>) -> Result<Vec<crate::online::SourceScriptInfo>, String> {
+pub fn source_script_list(
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::online::SourceScriptInfo>, String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
     Ok(crate::online::list_scripts(&conn))
 }
@@ -3659,7 +3661,11 @@ pub fn source_script_remove(state: State<'_, AppState>, id: i64) -> Result<(), S
 }
 
 #[tauri::command]
-pub fn source_script_set_enabled(state: State<'_, AppState>, id: i64, enabled: bool) -> Result<(), String> {
+pub fn source_script_set_enabled(
+    state: State<'_, AppState>,
+    id: i64,
+    enabled: bool,
+) -> Result<(), String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
     crate::online::set_script_enabled(&conn, id, enabled)
 }
@@ -3673,9 +3679,11 @@ pub async fn online_search(
     limit: Option<usize>,
 ) -> Result<crate::online::OnlineSearchOutcome, String> {
     let limit = limit.unwrap_or(20);
-    tauri::async_runtime::spawn_blocking(move || crate::online::search_all(&keyword, &platforms, limit))
-        .await
-        .map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::online::search_all(&keyword, &platforms, limit)
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// 登记远程代理目标（脚本解析出的播放地址 / 搜索结果封面），返回 token。
@@ -3714,7 +3722,10 @@ pub async fn online_proxy_http(
 /// （均为标准 LRC 文本，前端按行起点时间合并）；无歌词返回 null。
 /// 必须 async + spawn_blocking：网络请求不能占主线程。
 #[tauri::command]
-pub async fn online_lyric(platform: String, songmid: String) -> Result<Option<crate::online::LyricResult>, String> {
+pub async fn online_lyric(
+    platform: String,
+    songmid: String,
+) -> Result<Option<crate::online::LyricResult>, String> {
     tauri::async_runtime::spawn_blocking(move || crate::online::fetch_lyric(&platform, &songmid))
         .await
         .map_err(|e| e.to_string())?

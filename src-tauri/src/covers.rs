@@ -382,10 +382,8 @@ mod tests {
     use super::*;
 
     fn tmp_dir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!(
-            "lanmusic-covers-test-{tag}-{}",
-            std::process::id()
-        ));
+        let d =
+            std::env::temp_dir().join(format!("lanmusic-covers-test-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
@@ -408,7 +406,10 @@ mod tests {
         let large = image::DynamicImage::ImageRgb8(image::RgbImage::new(2048, 1024));
         let mut buf2 = Vec::new();
         large
-            .write_to(&mut std::io::Cursor::new(&mut buf2), image::ImageFormat::Png)
+            .write_to(
+                &mut std::io::Cursor::new(&mut buf2),
+                image::ImageFormat::Png,
+            )
             .unwrap();
         save_cover(&dir, 2, &buf2).unwrap();
         let out2 = image::open(dir.join("2.jpg")).unwrap();

@@ -25,6 +25,7 @@ import { toast } from '@/composables/useToast'
 import { confirmDialog } from '@/composables/useConfirm'
 import { api } from '@/api/commands'
 import type { Track } from '@/types'
+import { isOnlineTrack } from '@/types'
 import { BaseButton } from '@/components/ui'
 import { useI18n } from 'vue-i18n'
 import { errorText } from '@/i18n/error'
@@ -174,7 +175,7 @@ async function batchRemoveFromLibrary() {
 /** 移除可能波及正在播放的歌曲：仍存在则不动，已消失则清空播放队列 */
 async function ensureCurrentTrackAlive() {
   const player = usePlayerStore()
-  if (!player.current) return
+  if (!player.current || isOnlineTrack(player.current)) return
   const still = await api.getTrack(player.current.id).catch(() => null)
   if (!still) player.clearQueue()
 }

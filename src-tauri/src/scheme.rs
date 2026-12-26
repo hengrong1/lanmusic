@@ -431,17 +431,6 @@ fn cap_open_range(r: &str) -> String {
     r.to_string()
 }
 
-/// 从 Content-Range 响应头中提取 total size（如 "bytes 0-2097151/12345678" → Some(12345678)）；
-/// 形如 "bytes 0-2097151/*"（未知 total）或非法格式返回 None。
-fn extract_content_range_total(cr: &str) -> Option<u64> {
-    let slash = cr.rfind('/')?;
-    let total_str = cr[slash + 1..].trim();
-    if total_str == "*" {
-        return None;
-    }
-    total_str.parse::<u64>().ok()
-}
-
 /// 从客户端 Range 请求提取 start 偏移（cap_open_range 已做封顶，不影响 start 值本身）。
 /// 后缀范围（bytes=-N）无法确定 start（依赖远端 total），返回 None。
 fn extract_range_start(range: Option<&str>) -> Option<u64> {
@@ -482,8 +471,19 @@ fn serve_remote_macos<R: Runtime>(
     range: Option<&str>,
 ) -> Response<Vec<u8>> {
     let (key, fingerprint) = transcode_cache_key(target);
-    // 转码缓存命中：直接按 Range 供流。同一首歌再次播放（新 token、无标记）走这里，
-    // 跳过首块嗅探、全量下载与解码，秒开
+    // 转码缓存命中：直接按 Range 供流。缓存文件由 transcode 原子发布，读到即完整。
+    if let Some(wav) = crate::transcode::cached_wav_path(app, key, &fingerprint) {
+        if let Ok(file) = std::fs::File::open(&wav) {
+            let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+            return serve_file_response(file, "audio/wav", size, range);
+        }
+    }
+    // 串行化首次转码：持锁期间其他并发 Range 在此等待，完成后二次查缓存直接命中，
+    // 不会重复全量下载、重复解码或并发写同一个缓存文件。
+    let _transcode_guard = match crate::transcode::encode_lock().lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
     if let Some(wav) = crate::transcode::cached_wav_path(app, key, &fingerprint) {
         if let Ok(file) = std::fs::File::open(&wav) {
             let size = file.metadata().map(|m| m.len()).unwrap_or(0);
@@ -498,13 +498,21 @@ fn serve_remote_macos<R: Runtime>(
         };
     }
     let is_first_chunk = extract_range_start(range).map(|s| s == 0).unwrap_or(true);
-    let (resp, sniff_transcode) =
-        proxy_send_inner(build_proxy_request(&target.url, range, &target.headers), &target.url, range);
+    let (resp, sniff_transcode) = proxy_send_inner(
+        build_proxy_request(&target.url, range, &target.headers),
+        &target.url,
+        range,
+    );
     if is_first_chunk && sniff_transcode {
         crate::online::mark_proxy_transcode(token);
-        log::info!("music:// 在线流为 FLAC/Ogg（WKWebView 不可解码），全量下载并转码为 WAV: {token}");
+        log::info!(
+            "music:// 在线流为 FLAC/Ogg（WKWebView 不可解码），全量下载并转码为 WAV: {token}"
+        );
         // 转码需要数秒（下载 20MB+ + 解码）：通知前端展示「转码中」反馈
-        let _ = app.emit(crate::online::TRANSCODE_EVENT, serde_json::json!({ "phase": "start" }));
+        let _ = app.emit(
+            crate::online::TRANSCODE_EVENT,
+            serde_json::json!({ "phase": "start" }),
+        );
         let t0 = std::time::Instant::now();
         return match crate::online::fetch_remote_full(&target.url, &target.headers) {
             Ok(full) => {
@@ -566,7 +574,12 @@ pub(crate) fn proxy_response_with_headers(
     client_range: Option<&str>,
     extra_headers: &[(String, String)],
 ) -> Response<Vec<u8>> {
-    proxy_send_inner(build_proxy_request(url, client_range, extra_headers), url, client_range).0
+    proxy_send_inner(
+        build_proxy_request(url, client_range, extra_headers),
+        url,
+        client_range,
+    )
+    .0
 }
 
 /// 发送代理请求并按 CHUNK 封顶构造响应；返回 (响应, 首块是否为 FLAC/Ogg)。
@@ -588,7 +601,10 @@ fn proxy_send_inner(
         .ok()
         .and_then(|u| u.host_str().map(|h| h.to_string()))
         .unwrap_or_else(|| "?".to_string());
-    log::info!("music:// 代理 {host} HTTP {status} (range={:?})", client_range.is_some());
+    log::info!(
+        "music:// 代理 {host} HTTP {status} (range={:?})",
+        client_range.is_some()
+    );
     if !(status.is_success() || status == reqwest::StatusCode::PARTIAL_CONTENT) {
         // 429 = OpenList 的 WebDAV 认证失败锁定（按 IP 计次，锁 5 分钟）；
         // 5xx = 上游暂时故障。两者都属于「稍后再试」，回 503 而不是 404，
@@ -608,33 +624,35 @@ fn proxy_send_inner(
         .map(str::to_string);
     // 转发上游 Content-Type：WKWebView 的媒体引擎对无扩展名的自定义协议 URL
     // （music://remote/{token}）完全依赖响应 MIME 选解码器——缺 Content-Type
-    // 会直接 media error code=4（SRC_NOT_SUPPORTED）。实测酷我 CDN 返回
-    // audio/mpeg，不转发就播不出来（2026-12-25）
+    // 会直接 media error code=4（SRC_NOT_SUPPORTED）。
     let upstream_content_type: Option<reqwest::header::HeaderValue> =
         resp.headers().get(CONTENT_TYPE).cloned();
-
-    // 最多缓冲 CHUNK 字节，超出部分截断（客户端会继续请求后续 Range）
+    let upstream_len = resp.content_length();
+    let upstream_partial = status == reqwest::StatusCode::PARTIAL_CONTENT;
     let mut resp = resp;
-    let mut buf = Vec::new();
-    let _ = (&mut resp).take(CHUNK).read_to_end(&mut buf);
-    let buf_len = buf.len() as u64;
 
-    // 基于本地实际截断字节数重写 Content-Range，保证头/体完全一致：
-    // - 客户端请求的 start（若无 Range 则默认 0）
-    // - end = start + buf_len - 1（空 body 时 end=start 也合法）
-    // - total 优先从远端 Content-Range 的 /size 取，没有则用 "*"
-    let start = extract_range_start(client_range).unwrap_or(0);
-    let end = start.saturating_add(buf_len.saturating_sub(1));
-    let total = content_range
-        .as_deref()
-        .and_then(extract_content_range_total);
-    let truncated = match total {
-        Some(t) => buf_len < t.saturating_sub(start).min(t),
-        None => buf_len >= CHUNK, // 未知 total 时：缓冲填满了 CHUNK 则视为截断
+    // 严格保证「响应字节 == 声明偏移处的字节」：上游返回 206 用其 Content-Range 起点；
+    // 上游忽略 Range 返回 200 时先流式丢弃前 start 字节再取块，绝不把文件头冒充中间分块。
+    let (buf, partial, start, total) = match build_proxy_range_chunk(
+        &mut resp,
+        upstream_partial,
+        content_range.as_deref(),
+        upstream_len,
+        client_range,
+    ) {
+        Ok(chunk) => chunk,
+        Err(ProxyRangeError::NotSatisfiable) => return (range_not_satisfiable(), false),
+        Err(ProxyRangeError::ReadFailed) => {
+            log::warn!("music:// 远端分块读取中断: {url}");
+            return (bad_gateway(), false);
+        }
     };
-    let has_remote_range = content_range.is_some();
-    // 响应状态：远端 206 或 本地截断都应返回 206
-    let partial = has_remote_range || truncated;
+    let buf_len = buf.len() as u64;
+    let end = if buf_len == 0 {
+        start
+    } else {
+        start.saturating_add(buf_len - 1)
+    };
     let range_value = match total {
         Some(t) => format!("bytes {}-{}/{}", start, end, t),
         None => format!("bytes {}-{}/*", start, end),
@@ -643,7 +661,9 @@ fn proxy_send_inner(
     // 首块诊断日志：在线音源「解析成功但播不出」的关键一线——记录实际喂给
     // 媒体引擎的内容类型 / 编码 / 魔数（macOS WKWebView 解不了 Ogg/Opus 等容器，
     // 需转码兜底，见 transcode.rs；只记首块，每次播放一条不刷屏）
-    let is_first_chunk = extract_range_start(client_range).map(|s| s == 0).unwrap_or(true);
+    let is_first_chunk = extract_range_start(client_range)
+        .map(|s| s == 0)
+        .unwrap_or(true);
     if is_first_chunk {
         let ct = resp
             .headers()
@@ -676,11 +696,21 @@ fn proxy_send_inner(
     if partial {
         builder = builder.header(CONTENT_RANGE, range_value);
     }
-    // Content-Type：优先上游（x- 变体规范化为标准类型，WebKit 对 x-flac 等支持
-    // 不一致）；上游缺失时按音频魔数嗅探（buf 已缓冲，直接看首字节）
+    // Content-Type：优先上游规范化类型；上游缺失或为泛型 octet-stream 时按魔数兜底
+    let sniffed = sniff_media_mime(&buf).to_string();
     let content_type = match upstream_content_type {
-        Some(v) => normalize_mime(&v.to_str().unwrap_or("")),
-        None => sniff_media_mime(&buf).to_string(),
+        Some(v) => {
+            let normalized = normalize_mime(v.to_str().unwrap_or(""));
+            if normalized.is_empty()
+                || (normalized == "application/octet-stream"
+                    && sniffed != "application/octet-stream")
+            {
+                sniffed
+            } else {
+                normalized
+            }
+        }
+        None => sniffed,
     };
     builder = builder.header(CONTENT_TYPE, content_type);
     // 首块是否为 FLAC/Ogg（macOS WKWebView 无法解码裸流，调用方据此走转码兜底）
@@ -690,6 +720,104 @@ fn proxy_send_inner(
 }
 
 /// WebKit/Chromium 对 x- 变体 MIME 支持不一致：统一规范化为标准音频类型
+#[derive(Debug, PartialEq, Eq)]
+enum ProxyRangeError {
+    NotSatisfiable,
+    ReadFailed,
+}
+
+/// 解析 `Content-Range: bytes a-b/total`（total 可为 `*`）→ (start, end, total)
+fn parse_content_range_parts(cr: &str) -> Option<(u64, u64, Option<u64>)> {
+    let rest = cr.trim().strip_prefix("bytes ")?;
+    let (range_part, total_part) = rest.split_once('/')?;
+    let (a, b) = range_part.split_once('-')?;
+    let start: u64 = a.trim().parse().ok()?;
+    let end: u64 = b.trim().parse().ok()?;
+    if end < start {
+        return None;
+    }
+    let total = match total_part.trim() {
+        "*" => None,
+        s => {
+            let t: u64 = s.parse().ok()?;
+            if end >= t {
+                return None;
+            }
+            Some(t)
+        }
+    };
+    Some((start, end, total))
+}
+
+/// 读取并构造代理分块，返回 (body, partial, start, total)。
+/// - 上游 206 + 合法 Content-Range：字节起点直接取上游声明的 cr_start（含后缀 Range 映射后的真实偏移）。
+/// - 上游 200（忽略客户端 Range）：按客户端请求的 start 先流式丢弃再取块（后缀 bytes=-N 也能算准 start），
+///   内存占用仍封顶 CHUNK，绝不伪造与内容不符的 Content-Range。
+fn build_proxy_range_chunk<R: std::io::Read>(
+    reader: &mut R,
+    upstream_partial: bool,
+    cr_header: Option<&str>,
+    upstream_len: Option<u64>,
+    client_range: Option<&str>,
+) -> Result<(Vec<u8>, bool, u64, Option<u64>), ProxyRangeError> {
+    if let (true, Some((cr_start, _, cr_total))) = (
+        upstream_partial,
+        cr_header.and_then(parse_content_range_parts),
+    ) {
+        let mut buf = Vec::new();
+        reader
+            .take(CHUNK)
+            .read_to_end(&mut buf)
+            .map_err(|_| ProxyRangeError::ReadFailed)?;
+        if buf.is_empty() {
+            return Err(ProxyRangeError::NotSatisfiable);
+        }
+        return Ok((buf, true, cr_start, cr_total));
+    }
+
+    // 上游未给出可用的分段起点（常见于上游忽略 Range 返回 200）：按客户端请求定位
+    let total = upstream_len;
+    let start = if let Some(s) = extract_range_start(client_range) {
+        s
+    } else if let Some(rest) = client_range.and_then(|r| r.trim().strip_prefix("bytes=-")) {
+        let suffix_n = rest.parse::<u64>().ok().unwrap_or(0).min(CHUNK);
+        if suffix_n == 0 {
+            return Err(ProxyRangeError::NotSatisfiable);
+        }
+        total.map(|t| t.saturating_sub(suffix_n)).unwrap_or(0)
+    } else {
+        0
+    };
+
+    if start > 0 {
+        let skipped = std::io::copy(&mut reader.take(start), &mut std::io::sink())
+            .map_err(|_| ProxyRangeError::ReadFailed)?;
+        if skipped < start {
+            return Err(ProxyRangeError::NotSatisfiable);
+        }
+    }
+    let take_limit = match total {
+        Some(t) if start < t => CHUNK.min(t - start),
+        Some(_) => 0,
+        None => CHUNK,
+    };
+    let mut buf = Vec::new();
+    reader
+        .take(take_limit)
+        .read_to_end(&mut buf)
+        .map_err(|_| ProxyRangeError::ReadFailed)?;
+    let end_offset = start.saturating_add(buf.len() as u64);
+    let partial = client_range.is_some()
+        || match total {
+            Some(t) => end_offset < t,
+            None => buf.len() as u64 >= CHUNK,
+        };
+    if buf.is_empty() && (client_range.is_some() || total.unwrap_or(0) > 0) {
+        return Err(ProxyRangeError::NotSatisfiable);
+    }
+    Ok((buf, partial, start, total))
+}
+
 fn normalize_mime(ct: &str) -> String {
     let base = ct
         .trim()
@@ -860,8 +988,14 @@ mod tests {
             crate::scheme::transcode_cache_key(&target)
         };
         // 曲目身份相同、URL/token 不同（8 分钟 URL 缓存过期后脚本返回新签名直链）→ 键不变
-        let a = key_of("https://cdn.example.com/a.flac?sign=1", Some("s1|kw|123|flac"));
-        let b = key_of("https://cdn.example.com/a.flac?sign=2", Some("s1|kw|123|flac"));
+        let a = key_of(
+            "https://cdn.example.com/a.flac?sign=1",
+            Some("s1|kw|123|flac"),
+        );
+        let b = key_of(
+            "https://cdn.example.com/a.flac?sign=2",
+            Some("s1|kw|123|flac"),
+        );
         assert_eq!(a, b);
         // 未传 cache_key：退回按 URL——不同 URL 不同键
         let c = key_of("https://cdn.example.com/x.flac", None);
@@ -943,6 +1077,13 @@ pub(crate) fn sniff_image_mime(bytes: &[u8]) -> &'static str {
 fn not_found() -> Response<Vec<u8>> {
     Response::builder()
         .status(StatusCode::NOT_FOUND)
+        .body(Vec::new())
+        .unwrap()
+}
+
+fn range_not_satisfiable() -> Response<Vec<u8>> {
+    Response::builder()
+        .status(StatusCode::RANGE_NOT_SATISFIABLE)
         .body(Vec::new())
         .unwrap()
 }
@@ -1072,14 +1213,111 @@ fn serve_video<R: Runtime>(
 
 #[cfg(test)]
 mod sniff_tests {
+    use super::{build_proxy_range_chunk, ProxyRangeError};
+    use std::io::Cursor;
+
+    fn patterned(n: usize) -> Vec<u8> {
+        (0..n).map(|i| (i % 251) as u8).collect()
+    }
+
+    #[test]
+    fn proxy_chunk_uses_upstream_content_range_start_including_suffix() {
+        let data = patterned(100);
+        let mut r = Cursor::new(&data[..]);
+        let (buf, partial, start, total) = build_proxy_range_chunk(
+            &mut r,
+            true,
+            Some("bytes 950-1049/2000"),
+            Some(1000),
+            Some("bytes=-50"),
+        )
+        .unwrap();
+        assert!(partial);
+        assert_eq!(start, 950, "后缀 Range 必须用上游 Content-Range 起点而非 0");
+        assert_eq!(total, Some(2000));
+        assert_eq!(buf, data);
+    }
+
+    #[test]
+    fn proxy_chunk_aligns_bytes_when_upstream_ignores_range() {
+        let data = patterned(5000);
+        // 客户端请求 bytes=1500-，上游忽略 Range 返回 200 全量：跳过前 1500 字节后从 1500 处取
+        let mut r = Cursor::new(&data[..]);
+        let (buf, partial, start, total) = build_proxy_range_chunk(
+            &mut r,
+            false,
+            None,
+            Some(data.len() as u64),
+            Some("bytes=1500-"),
+        )
+        .unwrap();
+        assert!(partial);
+        assert_eq!(start, 1500);
+        assert_eq!(total, Some(5000));
+        assert_eq!(buf[0], data[1500]);
+        assert_eq!(buf.len(), 3500);
+        assert_eq!(buf[buf.len() - 1], data[4999]);
+
+        // 后缀 Range：bytes=-50 → 实际起点 4950
+        let mut r2 = Cursor::new(&data[..]);
+        let (buf2, _, start2, _) = build_proxy_range_chunk(
+            &mut r2,
+            false,
+            None,
+            Some(data.len() as u64),
+            Some("bytes=-50"),
+        )
+        .unwrap();
+        assert_eq!(start2, 4950);
+        assert_eq!(buf2, &data[4950..]);
+
+        // 起点超出文件总长：返回 416 而不是拼出错误 206
+        let mut r3 = Cursor::new(&data[..]);
+        assert_eq!(
+            build_proxy_range_chunk(&mut r3, false, None, Some(5000), Some("bytes=9000-")),
+            Err(ProxyRangeError::NotSatisfiable)
+        );
+    }
+
+    struct AlwaysFails;
+    impl std::io::Read for AlwaysFails {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("read error"))
+        }
+    }
+
+    #[test]
+    fn proxy_chunk_propagates_read_errors_instead_of_short_body() {
+        let mut r = AlwaysFails;
+        assert_eq!(
+            build_proxy_range_chunk(
+                &mut r,
+                true,
+                Some("bytes 0-99/1000"),
+                Some(100),
+                Some("bytes=0-99")
+            ),
+            Err(ProxyRangeError::ReadFailed)
+        );
+    }
+
     #[test]
     fn sniffs_common_audio_magic() {
         assert_eq!(super::sniff_media_mime(b"ID3\x04"), "audio/mpeg");
-        assert_eq!(super::sniff_media_mime(&[0xFF, 0xFB, 0x90, 0x00]), "audio/mpeg");
+        assert_eq!(
+            super::sniff_media_mime(&[0xFF, 0xFB, 0x90, 0x00]),
+            "audio/mpeg"
+        );
         assert_eq!(super::sniff_media_mime(b"fLaC\x00\x00"), "audio/flac");
         assert_eq!(super::sniff_media_mime(b"OggS\x00\x02"), "audio/ogg");
-        assert_eq!(super::sniff_media_mime(b"\x00\x00\x00\x18ftypM4A "), "audio/mp4");
+        assert_eq!(
+            super::sniff_media_mime(b"\x00\x00\x00\x18ftypM4A "),
+            "audio/mp4"
+        );
         assert_eq!(super::sniff_media_mime(b"RIFFxxxxWAVEfmt "), "audio/wav");
-        assert_eq!(super::sniff_media_mime(b"<html>"), "application/octet-stream");
+        assert_eq!(
+            super::sniff_media_mime(b"<html>"),
+            "application/octet-stream"
+        );
     }
 }

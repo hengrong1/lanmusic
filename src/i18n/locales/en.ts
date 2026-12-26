@@ -100,6 +100,7 @@ export default {
     normalizeDesc: 'Automatically adjust playback gain by track loudness to even out volume. Embedded ReplayGain tags are used when present; tracks without data are analyzed automatically in the background on track change, or use the button below to analyze the current track immediately.',
     normalizeAnalyze: 'Analyze Current Track',
     normalizeNoTrack: 'No track is currently playing',
+    normalizeOnlineUnsupported: 'Loudness analysis is not available for online streams',
     normalizeAnalyzed: 'Analyzed: suggested gain {db} dB',
     normalizeFailed: 'Analysis failed: {msg}',
     sleep: 'Sleep Timer', sleepRemaining: '{time} left',

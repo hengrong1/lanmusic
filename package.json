@@ -13,11 +13,12 @@
     "tauri": "tauri",
     "typecheck": "vue-tsc --noEmit",
     "test": "cargo test --manifest-path src-tauri/Cargo.toml",
+    "test:unit": "node --test \"tests/unit/*.test.ts\" \"tests/worker/*.test.mjs\" \"tests/player/*.test.mjs\"",
     "test:e2e": "playwright test -c tests/e2e/playwright.config.ts",
     "clippy": "cargo clippy --manifest-path src-tauri/Cargo.toml",
     "fmt": "cargo fmt --manifest-path src-tauri/Cargo.toml",
     "fmt:check": "cargo fmt --manifest-path src-tauri/Cargo.toml -- --check",
-    "verify": "pnpm typecheck && pnpm test && pnpm clippy"
+    "verify": "pnpm typecheck && pnpm test:unit && pnpm test && pnpm clippy"
   },
   "dependencies": {
     "@solar-icons/vue": "^2.3.2",

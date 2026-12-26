@@ -37,6 +37,10 @@ const BRIDGE_BODY_CAP: u64 = 20 * 1024 * 1024;
 const IMAGE_CAP: u64 = 8 * 1024 * 1024;
 /// 在线导入脚本的大小上限（洛雪脚本通常几十 KB）
 const SCRIPT_CAP: u64 = 2 * 1024 * 1024;
+/// 在线转码全量源文件上限（超过直接拒绝，绝不截断后当成完整曲转码缓存）
+pub const REMOTE_TRANSCODE_MAX_BYTES: u64 = 150 * 1024 * 1024;
+/// 单个在线下载文件的磁盘安全上限（防无限流写满磁盘）
+const MAX_DOWNLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// 在线下载进度事件（200ms 节流；total=0 表示总量未知）
 pub const DOWNLOAD_PROGRESS_EVENT: &str = "online:download-progress";
@@ -203,7 +207,7 @@ pub fn proxy_transcode_marked(token: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// 全量下载远程文件（在线转码用；cap 150MB 防失控）
+/// 全量下载远程文件（在线转码用；超过 150MB 明确报错，绝不静默截断后当完整曲转码）
 pub fn fetch_remote_full(url: &str, headers: &[(String, String)]) -> Result<Vec<u8>, String> {
     validate_proxy_url(url)?;
     validate_headers(headers)?;
@@ -215,10 +219,24 @@ pub fn fetch_remote_full(url: &str, headers: &[(String, String)]) -> Result<Vec<
         .send()
         .and_then(|r| r.error_for_status())
         .map_err(|e| format!("全量下载失败: {e}"))?;
+    let total = resp.content_length();
+    if let Some(len) = total {
+        if len > REMOTE_TRANSCODE_MAX_BYTES {
+            return Err(format!("音频文件过大（{len} 字节，超过转码 150MB 上限）"));
+        }
+    }
     let mut bytes = Vec::new();
-    resp.take(150 * 1024 * 1024)
+    resp.take(REMOTE_TRANSCODE_MAX_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| format!("全量下载中断: {e}"))?;
+    if bytes.len() as u64 > REMOTE_TRANSCODE_MAX_BYTES {
+        return Err("音频文件超过转码 150MB 上限".to_string());
+    }
+    if let Some(t) = total {
+        if bytes.len() as u64 != t {
+            return Err(format!("全量下载不完整（{}/{} 字节）", bytes.len(), t));
+        }
+    }
     Ok(bytes)
 }
 
@@ -278,7 +296,11 @@ pub fn parse_script_meta(script: &str) -> ScriptMeta {
             let Some(rest) = line.strip_prefix(tag) else {
                 continue;
             };
-            let rest = rest.trim_start().strip_prefix(':').unwrap_or(rest).trim_start();
+            let rest = rest
+                .trim_start()
+                .strip_prefix(':')
+                .unwrap_or(rest)
+                .trim_start();
             if rest.is_empty() {
                 return None;
             }
@@ -403,8 +425,7 @@ pub fn import_script_text(
         }
         // 重复导入视为「我要用这个源」：激活它（单活：停用其余）
         set_script_enabled(conn, id, true)?;
-        return get_script_info(conn, id)
-            .ok_or_else(|| "导入失败：读取已有条目出错".to_string());
+        return get_script_info(conn, id).ok_or_else(|| "导入失败：读取已有条目出错".to_string());
     }
 
     // 新条目：单活约束——停用其余脚本并插入启用态，事务内完成避免中途失败留下多启用项
@@ -576,11 +597,28 @@ pub struct OnlineSearchOutcome {
 /// 平台代码：kw 酷我 / kg 酷狗 / tx QQ / wy 网易 / mg 咪咕（暂不可用，公开
 /// 搜索接口有风控；脚本仍可解析 mg 的播放地址，只是搜索不出 mg 结果）。
 pub fn search_all(keyword: &str, platforms: &[String], limit: usize) -> OnlineSearchOutcome {
+    const KNOWN_PLATFORMS: &[&str] = &["kw", "kg", "tx", "wy", "mg"];
+    const MAX_SEARCH_PLATFORMS: usize = 5;
     let limit = limit.clamp(1, 30);
     let keyword = keyword.trim();
+    // 收敛线程规模：去重、过滤非法平台、限制并发平台数（防 IPC 传入超长数组 spawn 海量线程）
+    let mut valid: Vec<String> = Vec::new();
+    let mut invalid: Vec<OnlineSearchError> = Vec::new();
+    for raw in platforms {
+        let p = raw.trim().to_ascii_lowercase();
+        if !KNOWN_PLATFORMS.contains(&p.as_str()) {
+            invalid.push(OnlineSearchError {
+                platform: p,
+                message: "不支持的平台".to_string(),
+            });
+            continue;
+        }
+        if !valid.contains(&p) && valid.len() < MAX_SEARCH_PLATFORMS {
+            valid.push(p);
+        }
+    }
     let mut handles = Vec::new();
-    for p in platforms {
-        let p = p.trim().to_ascii_lowercase();
+    for p in valid {
         let keyword = keyword.to_string();
         handles.push(std::thread::spawn(move || {
             let res = run_search(&p, &keyword, limit);
@@ -588,11 +626,14 @@ pub fn search_all(keyword: &str, platforms: &[String], limit: usize) -> OnlineSe
         }));
     }
     let mut results = Vec::new();
-    let mut errors = Vec::new();
+    let mut errors = invalid;
     for h in handles {
         match h.join() {
             Ok((_, Ok(list))) => results.extend(list),
-            Ok((p, Err(e))) => errors.push(OnlineSearchError { platform: p, message: e }),
+            Ok((p, Err(e))) => errors.push(OnlineSearchError {
+                platform: p,
+                message: e,
+            }),
             Err(_) => errors.push(OnlineSearchError {
                 platform: "?".to_string(),
                 message: "搜索线程崩溃".to_string(),
@@ -602,7 +643,11 @@ pub fn search_all(keyword: &str, platforms: &[String], limit: usize) -> OnlineSe
     OnlineSearchOutcome { results, errors }
 }
 
-fn run_search(platform: &str, keyword: &str, limit: usize) -> Result<Vec<OnlineSearchResult>, String> {
+fn run_search(
+    platform: &str,
+    keyword: &str,
+    limit: usize,
+) -> Result<Vec<OnlineSearchResult>, String> {
     if keyword.is_empty() {
         return Err("关键词为空".to_string());
     }
@@ -689,8 +734,8 @@ fn search_kw(
         .and_then(|r| r.error_for_status())
         .and_then(|r| r.text())
         .map_err(|e| format!("请求酷我搜索失败: {e}"))?;
-    let v: serde_json::Value =
-        serde_json::from_str(&relax_single_quotes(&text)).map_err(|e| format!("解析酷我搜索失败: {e}"))?;
+    let v: serde_json::Value = serde_json::from_str(&relax_single_quotes(&text))
+        .map_err(|e| format!("解析酷我搜索失败: {e}"))?;
     let list = v
         .get("abslist")
         .and_then(|x| x.as_array())
@@ -707,10 +752,16 @@ fn search_kw(
         if name.is_empty() {
             continue;
         }
-        let singer = get_str(item, "ARTIST").map(|s| unescape_entities(&s)).unwrap_or_default();
-        let album = get_str(item, "ALBUM").map(|s| unescape_entities(&s)).filter(|s| !s.is_empty());
+        let singer = get_str(item, "ARTIST")
+            .map(|s| unescape_entities(&s))
+            .unwrap_or_default();
+        let album = get_str(item, "ALBUM")
+            .map(|s| unescape_entities(&s))
+            .filter(|s| !s.is_empty());
         let album_id = get_str(item, "ALBUMID");
-        let duration_ms = get_str(item, "DURATION").and_then(|s| s.parse::<i64>().ok()).map(|s| s * 1000);
+        let duration_ms = get_str(item, "DURATION")
+            .and_then(|s| s.parse::<i64>().ok())
+            .map(|s| s * 1000);
         // 封面：web_albumpic_short 为相对路径（如 "120/s3s94/93/xxx.jpg"，首段是图床
         // 尺寸档）。默认 120px 档在播放页 HiDPI 大图上发糊——实测同一路径换 1000 档
         // 仍是同一张图（清晰度更高），只在首段确为 "120" 时改写，未知形态原样拼接
@@ -853,7 +904,11 @@ fn search_tx(
             .and_then(|x| x.as_array())
             .map(|arr| {
                 arr.iter()
-                    .filter_map(|s| s.get("name").and_then(|n| n.as_str()).map(|n| n.to_string()))
+                    .filter_map(|s| {
+                        s.get("name")
+                            .and_then(|n| n.as_str())
+                            .map(|n| n.to_string())
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -931,7 +986,11 @@ fn search_wy(
             .and_then(|x| x.as_array())
             .map(|arr| {
                 arr.iter()
-                    .filter_map(|s| s.get("name").and_then(|n| n.as_str()).map(|n| n.to_string()))
+                    .filter_map(|s| {
+                        s.get("name")
+                            .and_then(|n| n.as_str())
+                            .map(|n| n.to_string())
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -1083,22 +1142,28 @@ pub fn bridge_http(req: ProxyHttpRequest) -> Result<ProxyHttpResponse, String> {
         .iter()
         .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
         .collect();
+    let total = resp.content_length();
+    if let Some(t) = total {
+        if t > BRIDGE_BODY_CAP {
+            return Err(format!("脚本接口响应过大（{t} 字节）"));
+        }
+    }
     let mut bytes = Vec::new();
-    resp.take(BRIDGE_BODY_CAP)
+    resp.take(BRIDGE_BODY_CAP + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| format!("读取响应失败: {e}"))?;
-    // 音源脚本流量留痕：中转服务的状态/响应采样是「洛雪能跑这里不能」类问题的关键一线
-    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(120)])
-        .replace(['\n', '\r', '\t'], " ")
-        .trim()
-        .to_string();
+    if bytes.len() as u64 > BRIDGE_BODY_CAP {
+        return Err("脚本接口响应超过 20MB 上限".to_string());
+    }
+    // 日志脱敏：URL 去掉 userinfo/query 值，响应只记魔数十六进制而非正文（防 token/key 明文落日志）
+    let head_hex: String = bytes.iter().take(16).map(|b| format!("{b:02x}")).collect();
     log::info!(
-        "[音源桥] {} {} -> {} ({}B) | {}",
+        "[音源桥] {} {} -> {} ({}B) magic={}",
         req.method,
-        req.url,
+        redact_url_for_log(&req.url),
         status,
         bytes.len(),
-        head
+        head_hex
     );
     let body_text = String::from_utf8_lossy(&bytes).into_owned();
     Ok(ProxyHttpResponse {
@@ -1108,6 +1173,28 @@ pub fn bridge_http(req: ProxyHttpRequest) -> Result<ProxyHttpResponse, String> {
         body_b64: base64::engine::general_purpose::STANDARD.encode(bytes),
         body_text: Some(body_text),
     })
+}
+
+/// 日志用 URL 脱敏：剥离 userinfo、fragment 与 query 值，只保留非敏感的 query 键名
+pub(crate) fn redact_url_for_log(raw: &str) -> String {
+    let Ok(mut u) = url::Url::parse(raw) else {
+        return "<invalid-url>".to_string();
+    };
+    let keys: Vec<String> = u
+        .query_pairs()
+        .map(|(k, _)| k.into_owned().chars().take(40).collect())
+        .take(20)
+        .collect();
+    let _ = u.set_username("");
+    let _ = u.set_password(None);
+    u.set_query(None);
+    u.set_fragment(None);
+    let base = u.to_string();
+    if keys.is_empty() {
+        base
+    } else {
+        format!("{base} [query keys: {}]", keys.join(", "))
+    }
 }
 
 // ---------------------------------------------------------------- 封面取回 / 在线下载
@@ -1135,7 +1222,9 @@ pub fn fetch_image(url: &str, headers: &[(String, String)]) -> Result<Vec<u8>, S
 fn sanitize_file_name(name: &str) -> String {
     let cleaned: String = name
         .chars()
-        .filter(|c| !matches!(c, '/' | '\\' | ':' | '\0' | '\n' | '\r'))
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
         .collect();
     let trimmed = cleaned.trim().trim_matches('.').trim().to_string();
     if trimmed.is_empty() {
@@ -1147,16 +1236,313 @@ fn sanitize_file_name(name: &str) -> String {
         let base = trimmed.split('.').next().unwrap_or("").to_ascii_uppercase();
         const RESERVED: &[&str] = &[
             "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
-            "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8",
-            "LPT9",
+            "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
         ];
         let guarded = if RESERVED.contains(&base.as_str()) {
             format!("_{trimmed}")
         } else {
             trimmed
         };
-        guarded.chars().take(180).collect()
+        truncate_file_name(&guarded, 200)
     }
+}
+
+const AUDIO_EXTS: &[&str] = &[
+    "mp3", "flac", "m4a", "aac", "ogg", "opus", "wav", "ape", "wma",
+];
+
+/// 按 UTF-8 字节上限截断文件名并保留音频扩展名（避免 180 个汉字 = 540 字节超 NAME_MAX）
+fn truncate_file_name(name: &str, max_bytes: usize) -> String {
+    if name.len() <= max_bytes {
+        return name.to_string();
+    }
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .filter(|e| AUDIO_EXTS.contains(&e.as_str()));
+    let ext_suffix = ext.map(|e| format!(".{e}")).unwrap_or_default();
+    let stem = name
+        .strip_suffix(&ext_suffix)
+        .filter(|_| !ext_suffix.is_empty())
+        .unwrap_or(name);
+    let budget = max_bytes.saturating_sub(ext_suffix.len());
+    let mut stem_out = String::new();
+    for ch in stem.chars() {
+        if stem_out.len() + ch.len_utf8() > budget {
+            break;
+        }
+        stem_out.push(ch);
+    }
+    let stem_out = stem_out.trim_end_matches('.').trim_end();
+    if stem_out.is_empty() {
+        format!("download{ext_suffix}")
+    } else {
+        format!("{stem_out}{ext_suffix}")
+    }
+}
+
+/// 按魔数嗅探音频真实扩展名（用于纠正 URL 无扩展名或后缀与实际容器不符的情况）
+fn sniff_audio_ext(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"fLaC") {
+        return Some("flac");
+    }
+    if bytes.starts_with(b"OggS") {
+        let head = &bytes[..bytes.len().min(4096)];
+        return Some(if head.windows(8).any(|w| w == b"OpusHead") {
+            "opus"
+        } else {
+            "ogg"
+        });
+    }
+    if bytes.len() > 11 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WAVE" {
+        return Some("wav");
+    }
+    if bytes.len() > 11 && &bytes[4..8] == b"ftyp" {
+        return Some("m4a");
+    }
+    // ADTS AAC（0xFFF1/0xFFF9）：需先于 MP3 帧同步判定（AAC 的 layer 位为 00）
+    if bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xF6) == 0xF0 {
+        return Some("aac");
+    }
+    if bytes.starts_with(b"ID3")
+        || (bytes.len() >= 2
+            && bytes[0] == 0xFF
+            && (bytes[1] & 0xE0) == 0xE0
+            && (bytes[1] & 0x06) != 0)
+    {
+        return Some("mp3");
+    }
+    if bytes.starts_with(b"MAC ") {
+        return Some("ape");
+    }
+    if bytes.starts_with(&[
+        0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62, 0xCE,
+        0x6C,
+    ]) {
+        return Some("wma");
+    }
+    None
+}
+
+/// 用真实音频扩展名替换文件名后缀（保留标题主名）
+fn with_audio_extension(file_name: &str, ext: &str) -> String {
+    let cleaned = sanitize_file_name(file_name);
+    if let Some((stem, old_ext)) = cleaned.rsplit_once('.') {
+        if AUDIO_EXTS.contains(&old_ext.to_ascii_lowercase().as_str()) && !stem.is_empty() {
+            return format!("{stem}.{ext}");
+        }
+    }
+    format!("{cleaned}.{ext}")
+}
+
+fn numbered_file_name(base: &str, n: u32) -> String {
+    if n == 0 {
+        return base.to_string();
+    }
+    if let Some((stem, ext)) = base.rsplit_once('.') {
+        if AUDIO_EXTS.contains(&ext.to_ascii_lowercase().as_str()) {
+            return truncate_file_name(&format!("{stem} ({n}).{ext}"), 240);
+        }
+    }
+    truncate_file_name(&format!("{base} ({n})"), 240)
+}
+
+/// 下载中途失败/超时/取消时的临时文件与预留占位清理守卫（Drop 自动清理，杜绝半成品遗留）
+struct DownloadCleanupGuard {
+    tmp_path: PathBuf,
+    reserved_dest: Option<PathBuf>,
+    committed: bool,
+}
+
+impl Drop for DownloadCleanupGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.tmp_path);
+        if !self.committed {
+            if let Some(p) = &self.reserved_dest {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+}
+
+fn is_non_audio_content_type(ct: &str) -> bool {
+    let essence = ct
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    essence.starts_with("text/")
+        || essence.contains("html")
+        || essence.contains("xml")
+        || essence.contains("json")
+        || essence == "application/javascript"
+}
+
+/// 已校验的 HTTP 响应体流式写入 `dir`：魔数/Content-Type 校验、真实扩展名纠正、
+/// create_new 原子占位绝不覆盖同名既有文件、写临时 .part 成功后原子改名、失败清理全部残留。
+fn write_verified_download<R: std::io::Read>(
+    reader: &mut R,
+    content_length: Option<u64>,
+    content_type: &str,
+    dir: &str,
+    file_name: &str,
+    emit_progress: impl Fn(DownloadProgress),
+) -> Result<String, String> {
+    if content_length == Some(0) {
+        return Err("下载内容为空（0 字节）".to_string());
+    }
+    if let Some(len) = content_length {
+        if len > MAX_DOWNLOAD_BYTES {
+            return Err("下载文件超过大小上限（2GB）".to_string());
+        }
+    }
+    if is_non_audio_content_type(content_type) {
+        return Err(format!(
+            "上游返回的不是音频内容（Content-Type: {content_type}）"
+        ));
+    }
+
+    std::fs::create_dir_all(dir).map_err(|e| format!("创建下载目录失败: {e}"))?;
+    // 先读首块做魔数嗅探（最多预读 64KB 保证完整文件头入缓冲，HTML/JSON 错误页不落盘）
+    let mut first = vec![0u8; 64 * 1024];
+    let mut first_len = 0usize;
+    while first_len < first.len() {
+        let n = reader
+            .read(&mut first[first_len..])
+            .map_err(|e| format!("读取音频流失败: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        first_len += n;
+    }
+    let prefix = &first[..first_len];
+    let magic_ext = sniff_audio_ext(prefix);
+    let ct_is_audio = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("audio/");
+    let Some(actual_ext) = magic_ext.map(str::to_string).or_else(|| {
+        if ct_is_audio {
+            // 音频 MIME 明确但首块未匹配已知魔数：退回文件名原扩展名或 mp3
+            let clean = sanitize_file_name(file_name);
+            clean
+                .rsplit_once('.')
+                .map(|(_, e)| e.to_ascii_lowercase())
+                .filter(|e| AUDIO_EXTS.contains(&e.as_str()))
+                .or_else(|| Some("mp3".to_string()))
+        } else {
+            None
+        }
+    }) else {
+        return Err("无法识别的音频格式（文件头非音频魔数）".to_string());
+    };
+
+    let base_name = with_audio_extension(file_name, &actual_ext);
+
+    // 临时文件：同目录内短名 create_new，杜绝并发冲突与长文件名超限
+    static PART_SEQ: AtomicU64 = AtomicU64::new(0);
+    let mut tmp_file = None;
+    let mut tmp_path = PathBuf::new();
+    for _ in 0..100 {
+        let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = now_millis() as u64;
+        let candidate = PathBuf::from(dir).join(format!(
+            ".lanmusic-dl-{}-{seq}-{nanos}.part",
+            std::process::id()
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => {
+                tmp_path = candidate;
+                tmp_file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("创建下载临时文件失败: {e}")),
+        }
+    }
+    // 先声明 guard、后声明 file：栈展开时 file 先关闭，guard 再删除已关闭的临时文件
+    let mut guard = DownloadCleanupGuard {
+        tmp_path: tmp_path.clone(),
+        reserved_dest: None,
+        committed: false,
+    };
+    let mut file = tmp_file.ok_or_else(|| "无法分配唯一临时文件".to_string())?;
+
+    use std::io::Write;
+    let total = content_length.unwrap_or(0);
+    let mut downloaded = 0u64;
+    let mut last_emit = Instant::now();
+    if first_len > 0 {
+        file.write_all(prefix)
+            .map_err(|e| format!("写入文件失败: {e}"))?;
+        downloaded += first_len as u64;
+    }
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf).map_err(|e| {
+            // 读取失败后先把错误抛出，guard 会在栈展开时清理临时文件
+            log::warn!("在线下载读取中断: {e}");
+            format!("下载中断: {e}")
+        })?;
+        if n == 0 {
+            break;
+        }
+        if downloaded.saturating_add(n as u64) > MAX_DOWNLOAD_BYTES {
+            return Err("下载文件超过大小上限（2GB）".to_string());
+        }
+        file.write_all(&buf[..n])
+            .map_err(|e| format!("写入文件失败: {e}"))?;
+        downloaded += n as u64;
+        if last_emit.elapsed() >= Duration::from_millis(200) {
+            last_emit = Instant::now();
+            emit_progress(DownloadProgress { downloaded, total });
+        }
+    }
+    if downloaded == 0 {
+        return Err("下载内容为空（0 字节）".to_string());
+    }
+    if let Some(expected) = content_length {
+        if downloaded != expected {
+            return Err(format!("下载不完整（{downloaded}/{expected} 字节）"));
+        }
+    }
+    file.sync_all().map_err(|e| format!("落盘同步失败: {e}"))?;
+    drop(file);
+
+    // create_new 原子预留最终文件名：任何已存在的同名文件（含用户曲库原文件）绝不覆盖
+    let mut reserved_path = None;
+    for n in 0..100_000u32 {
+        let candidate = PathBuf::from(dir).join(numbered_file_name(&base_name, n));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(placeholder) => {
+                drop(placeholder);
+                reserved_path = Some(candidate);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("预留下载文件名失败: {e}")),
+        }
+    }
+    let dest = reserved_path.ok_or_else(|| "同名文件过多，无法生成唯一文件名".to_string())?;
+    guard.reserved_dest = Some(dest.clone());
+    std::fs::rename(&tmp_path, &dest).map_err(|e| format!("写入目标文件失败: {e}"))?;
+    guard.committed = true;
+
+    emit_progress(DownloadProgress { downloaded, total });
+    log::info!("在线下载完成: {} ({downloaded} bytes)", dest.display());
+    Ok(dest.display().to_string())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1167,7 +1553,7 @@ pub struct DownloadProgress {
 }
 
 /// 流式下载在线文件到指定目录（进度经 `online:download-progress` 事件，200ms 节流）。
-/// 失败时清理半成品文件。
+/// 先写临时 .part 文件，校验与同步完成后原子改名；失败自动清理临时文件与预留占位。
 pub fn download_file(
     app: &AppHandle,
     url: &str,
@@ -1178,10 +1564,7 @@ pub fn download_file(
 ) -> Result<String, String> {
     validate_proxy_url(url)?;
     validate_headers(headers)?;
-    let dest = PathBuf::from(dir).join(sanitize_file_name(file_name));
-    let mut r = bridge_client()
-        .get(url)
-        .timeout(Duration::from_secs(3600));
+    let mut r = bridge_client().get(url).timeout(Duration::from_secs(3600));
     let mut has_ua = false;
     for (k, v) in headers {
         if k.eq_ignore_ascii_case("user-agent") {
@@ -1196,37 +1579,21 @@ pub fn download_file(
         .send()
         .and_then(|r| r.error_for_status())
         .map_err(|e| format!("下载请求失败: {e}"))?;
-    let total = resp.content_length().unwrap_or(0);
-    let mut file = std::fs::File::create(&dest).map_err(|e| format!("创建文件失败: {e}"))?;
-    let mut downloaded: u64 = 0;
-    let mut last_emit = Instant::now();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = resp
-            .read(&mut buf)
-            .map_err(|e| format!("下载中断: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        use std::io::Write;
-        file.write_all(&buf[..n])
-            .and_then(|_| file.flush())
-            .map_err(|e| format!("写入文件失败: {e}"))?;
-        downloaded += n as u64;
-        if last_emit.elapsed() >= Duration::from_millis(200) {
-            last_emit = Instant::now();
-            let _ = app.emit(
-                DOWNLOAD_PROGRESS_EVENT,
-                DownloadProgress { downloaded, total },
-            );
-        }
-    }
-    let _ = app.emit(DOWNLOAD_PROGRESS_EVENT, DownloadProgress { downloaded, total });
-    log::info!("在线下载完成: {} ({downloaded} bytes)", dest.display());
+    let total = resp.content_length();
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let dest = write_verified_download(&mut resp, total, &content_type, dir, file_name, |p| {
+        let _ = app.emit(DOWNLOAD_PROGRESS_EVENT, p);
+    })?;
+    let dest_path = PathBuf::from(&dest);
     if let Some(meta) = meta {
-        write_download_tags(&dest, meta);
+        write_download_tags(&dest_path, meta);
     }
-    Ok(dest.display().to_string())
+    Ok(dest)
 }
 
 /// 下载文件的元数据（前端随 `online_download` 传入，落盘后写入音频标签）。
@@ -1267,7 +1634,9 @@ fn sniff_image_mime(bytes: &[u8]) -> Option<lofty::picture::MimeType> {
 /// 不阻塞下载（标签其余字段照常写入）。
 fn fetch_cover_bytes(token: &str) -> Option<(Vec<u8>, lofty::picture::MimeType)> {
     let target = proxy_target(token)?;
-    let mut r = bridge_client().get(&target.url).timeout(Duration::from_secs(20));
+    let mut r = bridge_client()
+        .get(&target.url)
+        .timeout(Duration::from_secs(20));
     for (k, v) in &target.headers {
         r = r.header(k.as_str(), v);
     }
@@ -1383,7 +1752,10 @@ fn write_download_tags_inner(dest: &Path, meta: &DownloadMeta) -> Result<(), Str
         }
     }
     if let Some(l) = meta.lyric.as_deref().filter(|s| !s.trim().is_empty()) {
-        tag.insert(TagItem::new(ItemKey::Lyrics, ItemValue::Text(l.to_string())));
+        tag.insert(TagItem::new(
+            ItemKey::Lyrics,
+            ItemValue::Text(l.to_string()),
+        ));
     }
     bound
         .save(WriteOptions::default())
@@ -1450,9 +1822,8 @@ pub fn fetch_lyric(platform: &str, songmid: &str) -> Result<Option<LyricResult>,
         }
         "wy" => {
             // 网易云公开接口：lrc 主歌词 + tlyric 翻译 + romalrc 罗马音（有则返回）
-            let url = format!(
-                "https://music.163.com/api/song/lyric?id={songmid}&lv=-1&tv=-1&rv=-1"
-            );
+            let url =
+                format!("https://music.163.com/api/song/lyric?id={songmid}&lv=-1&tv=-1&rv=-1");
             let v: serde_json::Value = client
                 .get(&url)
                 .header("User-Agent", UA_DESKTOP)
@@ -1571,7 +1942,11 @@ pub fn fetch_lyric(platform: &str, songmid: &str) -> Result<Option<LyricResult>,
             if lyric.is_none() && trans.is_none() {
                 return Ok(None);
             }
-            Ok(Some(LyricResult { lyric, trans, roma: None }))
+            Ok(Some(LyricResult {
+                lyric,
+                trans,
+                roma: None,
+            }))
         }
         _ => Ok(None),
     }
@@ -1590,8 +1965,7 @@ struct KrcLineData {
 impl KrcLineData {
     /// 该行是否会出现在主输出中（有词或有可显示文本）
     fn emittable(&self) -> bool {
-        !self.plain.trim().is_empty()
-            || self.words.iter().any(|(_, t)| !t.trim().is_empty())
+        !self.plain.trim().is_empty() || self.words.iter().any(|(_, t)| !t.trim().is_empty())
     }
 }
 
@@ -1704,7 +2078,11 @@ fn fetch_tx_qrc(client: &reqwest::blocking::Client, songmid: &str) -> Option<Lyr
         .and_then(|r| r.json())
         .ok()?;
     let data = v.pointer("/lyric/data")?;
-    let raw_lyric = data.get("lyric").and_then(|x| x.as_str()).unwrap_or("").trim();
+    let raw_lyric = data
+        .get("lyric")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim();
     // 主歌词：加密 hex → QRC 解析 → 多时间标签逐字 LRC；解析不出 QRC 再尝试明文 LRC
     let mut lyric: Option<String> = None;
     if !raw_lyric.is_empty() {
@@ -1895,7 +2273,8 @@ fn krc_to_lyric(krc: &str) -> Option<LyricResult> {
                                         offset += 1;
                                         continue;
                                     }
-                                    let Some(rwords) = rows.get(i - offset).and_then(|x| x.as_array())
+                                    let Some(rwords) =
+                                        rows.get(i - offset).and_then(|x| x.as_array())
                                     else {
                                         continue;
                                     };
@@ -1961,7 +2340,13 @@ on(EVENT_NAMES.request, () => { return Promise.reject(new Error('e')) })
     fn script_meta_defaults_and_no_header() {
         let meta = parse_script_meta("const a = 1");
         assert_eq!(meta.name, "未命名音源");
-        assert_eq!(meta, ScriptMeta { name: "未命名音源".into(), ..Default::default() });
+        assert_eq!(
+            meta,
+            ScriptMeta {
+                name: "未命名音源".into(),
+                ..Default::default()
+            }
+        );
         // 字段缺省可删注释行
         let meta2 = parse_script_meta("/**\n * @name 只有名字\n */\nconst a = 1");
         assert_eq!(meta2.name, "只有名字");
@@ -1996,9 +2381,6 @@ const a = 1"#;
         assert_eq!(meta.name, "豆包定制[聚合音源]");
         assert_eq!(meta.author.as_deref(), Some("豆包定制"));
     }
-
-
-
 
     #[test]
     fn year_from_unix_ms_works() {
@@ -2049,7 +2431,10 @@ const a = 1"#;
         write_download_tags_inner(&path, &meta).expect("WAV 标签写入应成功");
 
         let tf = lofty::read_from_path(&path).unwrap();
-        let tag = tf.primary_tag().or_else(|| tf.first_tag()).expect("应有标签");
+        let tag = tf
+            .primary_tag()
+            .or_else(|| tf.first_tag())
+            .expect("应有标签");
         assert_eq!(tag.get_string(ItemKey::TrackTitle), Some("测试标题"));
         assert_eq!(tag.get_string(ItemKey::TrackArtist), Some("测试艺人"));
         assert_eq!(tag.get_string(ItemKey::AlbumTitle), Some("测试专辑"));
@@ -2063,7 +2448,15 @@ const a = 1"#;
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("tag_empty.wav");
         std::fs::write(&path, b"RIFFnotreally").unwrap();
-        let meta = DownloadMeta { title: None, artist: None, album: None, year: None, cover_token: None, lyric: None, external_lrc: None };
+        let meta = DownloadMeta {
+            title: None,
+            artist: None,
+            album: None,
+            year: None,
+            cover_token: None,
+            lyric: None,
+            external_lrc: None,
+        };
         // 全空 meta：直接返回 Ok，不碰文件（文件内容无效也不会报错）
         write_download_tags_inner(&path, &meta).expect("空 meta 应直接跳过");
     }
@@ -2158,8 +2551,14 @@ const a = 1"#;
         let rid = get_str(item, "MUSICRID").unwrap();
         assert_eq!(rid.strip_prefix("MUSIC_").unwrap(), "228908");
         assert_eq!(get_str(item, "NAME").unwrap(), "晴天");
-        assert_eq!(unescape_entities(&get_str(item, "AARTIST").unwrap()), "Jay Chou");
-        assert_eq!(get_str(item, "DURATION").and_then(|s| s.parse::<i64>().ok()), Some(269));
+        assert_eq!(
+            unescape_entities(&get_str(item, "AARTIST").unwrap()),
+            "Jay Chou"
+        );
+        assert_eq!(
+            get_str(item, "DURATION").and_then(|s| s.parse::<i64>().ok()),
+            Some(269)
+        );
     }
 
     #[test]
@@ -2205,7 +2604,10 @@ const a = 1"#;
         assert_eq!(sanitize_file_name("..hidden.."), "hidden");
         assert_eq!(sanitize_file_name("  "), "download");
         assert_eq!(sanitize_file_name(""), "download");
-        assert_eq!(sanitize_file_name("周杰伦 - 晴天.flac"), "周杰伦 - 晴天.flac");
+        assert_eq!(
+            sanitize_file_name("周杰伦 - 晴天.flac"),
+            "周杰伦 - 晴天.flac"
+        );
     }
 
     #[test]
@@ -2221,7 +2623,8 @@ const a = 1"#;
 
     #[test]
     fn proxy_target_ttl_sweeps_expired_entries() {
-        let token = register_proxy_target("https://example.com/ttl.mp3".to_string(), vec![], None).unwrap();
+        let token =
+            register_proxy_target("https://example.com/ttl.mp3".to_string(), vec![], None).unwrap();
         assert!(proxy_target(&token).is_some());
         // 人为把条目置为过期：下一次查询应触发惰性清理并返回 None
         {
@@ -2254,9 +2657,24 @@ const a = 1"#;
         // 非 http(s) 地址拒绝登记
         assert!(register_proxy_target("file:///etc/passwd".to_string(), vec![], None).is_err());
         // 缓存键长度约束
-        assert!(register_proxy_target("https://a.com/x.mp3".to_string(), vec![], Some(String::new())).is_err());
-        assert!(register_proxy_target("https://a.com/x.mp3".to_string(), vec![], Some("k".repeat(513))).is_err());
-        assert!(register_proxy_target("https://a.com/x.mp3".to_string(), vec![], Some("kw|123|320k".to_string())).is_ok());
+        assert!(register_proxy_target(
+            "https://a.com/x.mp3".to_string(),
+            vec![],
+            Some(String::new())
+        )
+        .is_err());
+        assert!(register_proxy_target(
+            "https://a.com/x.mp3".to_string(),
+            vec![],
+            Some("k".repeat(513))
+        )
+        .is_err());
+        assert!(register_proxy_target(
+            "https://a.com/x.mp3".to_string(),
+            vec![],
+            Some("kw|123|320k".to_string())
+        )
+        .is_ok());
     }
 
     fn scripts_test_conn() -> Connection {
@@ -2307,7 +2725,8 @@ const a = 1"#;
         set_script_enabled(&conn, a.id, false).unwrap();
         assert!(enabled_ids(&conn).is_empty());
         // 重复导入同原文（即使已被停用）→ 返回原条目、不新增行，并重新激活
-        let a2 = import_script_text(&conn, &make_script("源A", "1.0", "const a = 1"), None).unwrap();
+        let a2 =
+            import_script_text(&conn, &make_script("源A", "1.0", "const a = 1"), None).unwrap();
         assert_eq!(a2.id, a.id);
         assert_eq!(list_scripts(&conn).len(), 2);
         assert_eq!(enabled_ids(&conn), vec![a.id]);
@@ -2320,24 +2739,42 @@ const a = 1"#;
     fn script_update_url_overwrites_in_place() {
         let conn = scripts_test_conn();
         let url = "https://example.com/source.js";
-        let first = import_script_text(&conn, &make_script("测试源", "1.0", "const v = 1"), Some(url)).unwrap();
+        let first = import_script_text(
+            &conn,
+            &make_script("测试源", "1.0", "const v = 1"),
+            Some(url),
+        )
+        .unwrap();
         assert_eq!(enabled_ids(&conn), vec![first.id]);
         // 同来源链接的新版本：原地覆盖（id 不变、不新增行）
         let v2 = make_script("测试源", "2.0", "const v = 2");
         let updated = import_script_text(&conn, &v2, Some(url)).unwrap();
         assert_eq!(updated.id, first.id);
         assert_eq!(updated.version.as_deref(), Some("2.0"));
-        assert_eq!(get_script_text(&conn, first.id).as_deref(), Some(v2.as_str()));
+        assert_eq!(
+            get_script_text(&conn, first.id).as_deref(),
+            Some(v2.as_str())
+        );
         assert_eq!(list_scripts(&conn).len(), 1);
         assert!(updated.enabled);
         // 未启用的脚本更新后保持未启用（不悄悄切换当前生效源）
         set_script_enabled(&conn, first.id, false).unwrap();
-        let updated3 = import_script_text(&conn, &make_script("测试源", "3.0", "const v = 3"), Some(url)).unwrap();
+        let updated3 = import_script_text(
+            &conn,
+            &make_script("测试源", "3.0", "const v = 3"),
+            Some(url),
+        )
+        .unwrap();
         assert_eq!(updated3.id, first.id);
         assert!(!updated3.enabled);
         assert_eq!(list_scripts(&conn).len(), 1);
         // 不同来源链接、不同原文 → 新条目（单活切到新条目）
-        let other = import_script_text(&conn, &make_script("另一个源", "1.0", "const x = 1"), Some("https://example.com/other.js")).unwrap();
+        let other = import_script_text(
+            &conn,
+            &make_script("另一个源", "1.0", "const x = 1"),
+            Some("https://example.com/other.js"),
+        )
+        .unwrap();
         assert_ne!(other.id, first.id);
         assert_eq!(enabled_ids(&conn), vec![other.id]);
         assert_eq!(list_scripts(&conn).len(), 2);
@@ -2352,14 +2789,32 @@ const a = 1"#;
                 end_time: 2000,
                 text: "你好".into(),
                 words: vec![
-                    QrcWord { word: "你".into(), start_time: 1000, end_time: 1400 },
-                    QrcWord { word: "好".into(), start_time: 1400, end_time: 2000 },
+                    QrcWord {
+                        word: "你".into(),
+                        start_time: 1000,
+                        end_time: 1400,
+                    },
+                    QrcWord {
+                        word: "好".into(),
+                        start_time: 1400,
+                        end_time: 2000,
+                    },
                 ],
             },
             // 间奏占位：逐字输出跳过，行级输出也不产生空行
-            QrcLine { start_time: 2000, end_time: 2500, text: "".into(), words: vec![] },
+            QrcLine {
+                start_time: 2000,
+                end_time: 2500,
+                text: "".into(),
+                words: vec![],
+            },
             // 无词标签的普通行：按行级文本输出
-            QrcLine { start_time: 2500, end_time: 3000, text: "plain".into(), words: vec![] },
+            QrcLine {
+                start_time: 2500,
+                end_time: 3000,
+                text: "plain".into(),
+                words: vec![],
+            },
         ];
         assert_eq!(
             qrc_to_word_lrc(&lines).unwrap(),
@@ -2368,6 +2823,168 @@ const a = 1"#;
         assert_eq!(
             qrc_to_line_lrc(&lines).unwrap(),
             "[0:01.000]你好\n[0:02.500]plain\n"
+        );
+    }
+
+    fn fresh_download_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "lanmusic-dl-{tag}-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    struct BrokenAfterFirstChunk {
+        data: Vec<u8>,
+        pos: usize,
+        fail_after: usize,
+    }
+
+    impl std::io::Read for BrokenAfterFirstChunk {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.pos >= self.fail_after {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "simulated drop",
+                ));
+            }
+            let n = (self.data.len() - self.pos)
+                .min(buf.len())
+                .min(self.fail_after - self.pos);
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn download_never_overwrites_and_uses_magic_extension() {
+        let dir = fresh_download_dir("no-clobber");
+        let existing = dir.join("周杰伦 - 晴天.mp3");
+        std::fs::write(&existing, b"ORIGINAL-USER-FILE").unwrap();
+        // 内容实际为 MP3（ID3 头），即使传入 .flac 文件名也应纠正为 .mp3
+        let mut payload = b"ID3\x04\x00\x00\x00\x00\x00\x00".to_vec();
+        payload.extend_from_slice(&vec![0xAA; 100_000]);
+        let out1 = write_verified_download(
+            &mut &payload[..],
+            Some(payload.len() as u64),
+            "audio/mpeg",
+            dir.to_str().unwrap(),
+            "周杰伦 - 晴天.flac",
+            |_| {},
+        )
+        .unwrap();
+        assert!(out1.ends_with("周杰伦 - 晴天 (1).mp3"));
+        assert_eq!(std::fs::read(&existing).unwrap(), b"ORIGINAL-USER-FILE");
+
+        // 再来一次同名下载：继续生成 (2)，不覆盖 (1) 与原始文件
+        let out2 = write_verified_download(
+            &mut &payload[..],
+            Some(payload.len() as u64),
+            "application/octet-stream",
+            dir.to_str().unwrap(),
+            "周杰伦 - 晴天.flac",
+            |_| {},
+        )
+        .unwrap();
+        assert!(out2.ends_with("周杰伦 - 晴天 (2).mp3"));
+        assert_eq!(std::fs::read(&existing).unwrap(), b"ORIGINAL-USER-FILE");
+        assert_eq!(std::fs::read(&out1).unwrap().len(), payload.len());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn download_rejects_html_empty_and_cleans_partial_on_error() {
+        let dir = fresh_download_dir("cleanup");
+        let dir_str = dir.to_str().unwrap();
+        // 1. HTTP 200 但 Content-Type 是 HTML → 拒绝且目录无文件
+        let html = b"<html>vip expired</html>";
+        assert!(write_verified_download(
+            &mut &html[..],
+            Some(html.len() as u64),
+            "text/html; charset=utf-8",
+            dir_str,
+            "a.mp3",
+            |_| {}
+        )
+        .is_err());
+        // 2. octet-stream 但内容不是音频魔数 → 拒绝且目录无文件
+        let garbage = b"<html>not audio</html>".to_vec();
+        assert!(write_verified_download(
+            &mut &garbage[..],
+            None,
+            "application/octet-stream",
+            dir_str,
+            "a.mp3",
+            |_| {}
+        )
+        .is_err());
+        // 3. 空内容 → 拒绝
+        assert!(write_verified_download(
+            &mut &[][..],
+            Some(0),
+            "audio/mpeg",
+            dir_str,
+            "a.mp3",
+            |_| {}
+        )
+        .is_err());
+        // 4. 流中途断开且长度不符 → 失败，临时文件和半成品全部清理
+        let mut payload = b"ID3\x04".to_vec();
+        payload.extend(vec![0x55u8; 200_000]);
+        let mut broken = BrokenAfterFirstChunk {
+            data: payload,
+            pos: 0,
+            fail_after: 100_000,
+        };
+        assert!(write_verified_download(
+            &mut broken,
+            Some(200_004),
+            "audio/mpeg",
+            dir_str,
+            "b.mp3",
+            |_| {}
+        )
+        .is_err());
+
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            0,
+            "目录不应残留任何文件或 .part"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filename_utf8_truncation_and_sanitize_keep_extension() {
+        let long_cn = format!("{}.flac", "歌".repeat(120));
+        let s = sanitize_file_name(&long_cn);
+        assert!(s.len() <= 200);
+        assert!(s.ends_with(".flac"));
+        assert_eq!(sanitize_file_name("a*b?c<>|d.mp3"), "abcd.mp3");
+        assert_eq!(sniff_audio_ext(&[0xFF, 0xF1, 0x50, 0x80]), Some("aac"));
+        assert_eq!(sniff_audio_ext(&[0xFF, 0xFB, 0x90, 0x00]), Some("mp3"));
+    }
+
+    #[test]
+    fn url_log_redaction_and_platform_cap() {
+        let red = redact_url_for_log(
+            "https://user:pass@example.com/api/geturl?token=SECRET123&id=42#frag",
+        );
+        assert!(red.contains("https://example.com/api/geturl"));
+        assert!(red.contains("token") && red.contains("id"));
+        assert!(!red.contains("SECRET123") && !red.contains("pass") && !red.contains("frag"));
+
+        let mut platforms = vec!["kw".to_string(); 500];
+        platforms.extend((0..500).map(|i| format!("invalid{i}")));
+        let outcome = search_all("", &platforms, 20);
+        // 空关键词下合法平台立即失败，kw 只搜一次（仅 1 条 kw 错误，不 spawn 500 线程）
+        assert_eq!(
+            outcome.errors.iter().filter(|e| e.platform == "kw").count(),
+            1
         );
     }
 }

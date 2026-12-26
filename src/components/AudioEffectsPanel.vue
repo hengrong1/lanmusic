@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
+import { isOnlineTrack } from '@/types'
 import { useI18n } from 'vue-i18n'
 import { BaseSwitch, BaseButton, BaseSlider } from '@/components/ui'
 import EqualizerPanel from '@/components/EqualizerPanel.vue'
@@ -35,6 +36,10 @@ async function analyzeCurrent() {
   const cur = player.current
   if (!cur) {
     toast(tr('effects.normalizeNoTrack'), 'info')
+    return
+  }
+  if (isOnlineTrack(cur)) {
+    toast(tr('effects.normalizeOnlineUnsupported'), 'info')
     return
   }
   analyzing.value = true
@@ -125,7 +130,7 @@ function onMacTouchBar(v: boolean) {
       </div>
       <div class="rounded-2xl shadow-sm hover-accent-border border border-zinc-200 bg-white p-4 text-sm dark:border-zinc-800 dark:bg-zinc-900">
         <p class="mb-3 text-xs leading-relaxed text-zinc-500">{{ t('effects.normalizeDesc') }}</p>
-        <BaseButton size="sm" :loading="analyzing" :disabled="analyzing || !player.current" @click="analyzeCurrent">
+        <BaseButton size="sm" :loading="analyzing" :disabled="analyzing || !player.current || isOnlineTrack(player.current)" @click="analyzeCurrent">
           {{ t('effects.normalizeAnalyze') }}
         </BaseButton>
       </div>

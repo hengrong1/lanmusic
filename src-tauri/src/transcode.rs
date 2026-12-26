@@ -58,9 +58,8 @@ pub fn serve_transcoded<R: Runtime>(
 }
 
 /// WAV 文件有效性：有数据（> 44 字节）且文件头是真实 RIFF 头。
-/// 只查 len 会把解码中途失败留下的「44 字节全零占位头 + 部分 PCM」残骸当成
-/// 有效缓存命中——播出来就是一首被截断的歌（播完残骸 ended 自动跳下一首）。
-/// 顺带挡掉并发解码时的 44 字节占位窗口（写完 RIFF 头才算成形）。
+/// ensure_wav 始终先写独立临时文件、完整解码回填头后再原子改名为正式缓存文件，
+/// 因此正式路径出现的 RIFF 文件必为完整解码产物（旧会话崩溃残留的非 RIFF 文件也会被拦下）。
 fn wav_file_valid(path: &Path) -> bool {
     let Ok(meta) = path.metadata() else {
         return false;
@@ -77,7 +76,11 @@ fn wav_file_valid(path: &Path) -> bool {
 
 /// 缓存命中检查（只查不转）：供在线音源代理的后续 Range 分块直接从缓存 WAV 供流，
 /// 避免每块都重新下载源文件
-pub fn cached_wav_path<R: Runtime>(app: &AppHandle<R>, track_id: i64, fingerprint: &str) -> Option<PathBuf> {
+pub fn cached_wav_path<R: Runtime>(
+    app: &AppHandle<R>,
+    track_id: i64,
+    fingerprint: &str,
+) -> Option<PathBuf> {
     let dir = cache_dir(app)?;
     let out = dir.join(format!("{track_id}-{fingerprint}.wav"));
     wav_file_valid(&out).then_some(out)
@@ -97,13 +100,36 @@ fn ensure_wav<R: Runtime>(
         .ok_or_else(|| crate::error::err(crate::error::codes::TRANSCODE_CACHE_DIR))?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let out = dir.join(format!("{track_id}-{fingerprint}.wav"));
-    // 解码失败清掉半成品：残骸留着会被上面的 RIFF 有效性检查拦住，
-    // 但及时清理能让下一次播放直接重转，不留垃圾
-    decode_to_wav(source_bytes, &out)
-        .inspect_err(|_| {
-            let _ = std::fs::remove_file(&out);
-        })
-        .map(|_| out)
+    // 原子缓存发布：先写独立临时文件，完整解码并回填 RIFF 头后原子改名；
+    // 并发 Range 请求绝不会把半写文件当成缓存命中，解码失败也不会污染正式路径。
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!("{track_id}-{fingerprint}.tmp-{seq}.wav"));
+    let _ = std::fs::remove_file(&tmp);
+    match decode_to_wav(source_bytes, &tmp) {
+        Ok(()) => {
+            // 目标若是旧的无效残骸先移除（rename 替换已打开文件在部分平台会失败）
+            if out.exists() && !wav_file_valid(&out) {
+                let _ = std::fs::remove_file(&out);
+            }
+            std::fs::rename(&tmp, &out).map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                e.to_string()
+            })?;
+            Ok(out)
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+/// 同一缓存键串行解码锁：供在线代理在「全量下载 + 转码」外围持锁，
+/// 防首个请求解码期间多个并发 Range 重复全量下载同一首歌。
+pub fn encode_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
 }
 
 /// symphonia 要求的内存源：Cursor 不直接实现 MediaSource，包一层
@@ -322,6 +348,32 @@ mod tests {
         assert_eq!(&header[8..12], b"WAVE");
         let rate = u32::from_le_bytes([header[24], header[25], header[26], header[27]]);
         assert!((8000..=192_000).contains(&rate), "采样率异常: {rate}");
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn decode_inline_flac_fixture_to_wav() {
+        use base64::Engine as _;
+        // 0.08s / 8kHz / mono sine 的最小 FLAC（已剥 PADDING 块）
+        let b64 = concat!(
+            "ZkxhQwAAACIAqgCqAABjAAB+AfQA8AAAAoDXx59o30KI0bR1eRYoaiLahAAALAwAAABMYXZmNjMuMS4xMDIBAAAAFAAAAGVuY29kZXI9TGF2ZjYzLjEuMTAy",
+            "//hkCACptUIBIgU/5rwiwB4KAAAAAAAAOAA6ASDocETjfk5dnWM6WxjHMUpCc81zOcaWtrWNUpCc73rWsJS1jHMWpCF53veM4WtjWsUtKc7k6v7UYhBCM29V1L7UYxiCM2nVVKtuYhDCEyZe7q9uZjGIRmn5eVfUzCEMQAOv//hkCAGpoEIM8Qj+5rwjwBwBa9+XrYyEIIxsl/K6+9CMYxCIl/Ly/xMYhBGJp1Vy9dSMYhDIkq8qr/kIwhiMifq7rfEYzCEQltV1f2oxDEIbNV6l62oxGEMzafl5eszMIYhG0quA21f/+GQIAqmfSPDJ8APxIPQA+Evlmb6+8Exb22ABcARCISRaOcaYlAUIiWTc+iiCgiRdHvQYEYLBEKBGkONGkoEiIhcm4yGLIJEJETTe60JIBMQuRwyOixCQiS1mj7JIIhIJkno9DCoE/YT/+GQIA4FSQgTxCc7mvBPANAG5xSkVPpWtqbnFOcQQzuj0tatezSGEEOcjp32pevbzFFOIYzI32pelMwhTnFKdlX6XtT92hjCCHM7L1L0v/Y7nOcQpVT6SdPw8wSBQNAAKse8="
+        );
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap();
+        let out = std::env::temp_dir().join(format!(
+            "lanmusic-flac-inline-test-{}.wav",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&out);
+        decode_to_wav(&bytes, &out).expect("FLAC 应能解码为 WAV（即使 hint 为 ogg）");
+        assert!(wav_file_valid(&out), "转码产物应为有效 RIFF WAV");
+        let mut f = std::fs::File::open(&out).unwrap();
+        let mut header = [0u8; 44];
+        std::io::Read::read_exact(&mut f, &mut header).unwrap();
+        let rate = u32::from_le_bytes([header[24], header[25], header[26], header[27]]);
+        assert_eq!(rate, 8000);
         let _ = std::fs::remove_file(&out);
     }
 }

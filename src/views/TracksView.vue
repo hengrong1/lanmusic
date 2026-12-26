@@ -11,6 +11,7 @@ import { Playlist2Icon as ListPlus } from '@solar-icons/vue/linear/playlist-2'
 import { AddSquareIcon as AddSquare } from '@solar-icons/vue/linear/add-square'
 import { TrashBinTrashIcon as TrashBinTrash } from '@solar-icons/vue/linear/trash-bin-trash'
 import { open as openFileDialog } from '@tauri-apps/plugin-dialog'
+import { isOnlineTrack } from '@/types'
 import TrackTable from '@/components/TrackTable.vue'
 import EmptyState from '@/components/EmptyState.vue'
 import ContextMenu from '@/components/ContextMenu.vue'
@@ -197,8 +198,8 @@ async function batchRemoveFromLibrary() {
     toast(t('library.removedFromLibrary', { count: removed }))
     exitBatch()
     await Promise.all([library.loadTracks(), library.loadStats(), library.loadPlaylists()])
-    const still = player.current ? await api.getTrack(player.current.id).catch(() => null) : null
-    if (player.current && !still) player.clearQueue()
+    const still = player.current && !isOnlineTrack(player.current) ? await api.getTrack(player.current.id).catch(() => null) : null
+    if (player.current && !isOnlineTrack(player.current) && !still) player.clearQueue()
   } catch (e) {
     toast(errorText(e), 'error')
   }

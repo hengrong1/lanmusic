@@ -16,6 +16,7 @@ import { ListCrossMinimalisticIcon as ListCross } from '@solar-icons/vue/linear/
 import { AddSquareIcon as AddSquare } from '@solar-icons/vue/linear/add-square'
 import { TrashBinTrashIcon as TrashBinTrash } from '@solar-icons/vue/linear/trash-bin-trash'
 import type { Track } from '@/types'
+import { isOnlineTrack } from '@/types'
 import VirtualList from '@/components/VirtualList.vue'
 import ContextMenu from '@/components/ContextMenu.vue'
 import HighlightText from '@/components/HighlightText.vue'
@@ -366,8 +367,8 @@ const menuItems = computed<MenuItem[]>(() => {
             emit('refresh')
             void library.loadStats()
             // 移除的是正在播放的歌曲：清空播放队列
-            const still = player.current ? await api.getTrack(player.current.id).catch(() => null) : null
-            if (player.current && !still) player.clearQueue()
+            const still = player.current && !isOnlineTrack(player.current) ? await api.getTrack(player.current.id).catch(() => null) : null
+            if (player.current && !isOnlineTrack(player.current) && !still) player.clearQueue()
           }
         })
         .catch((e) => toast(errorText(e), 'error'))

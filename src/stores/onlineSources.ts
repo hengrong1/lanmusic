@@ -42,6 +42,9 @@ export const useOnlineSourcesStore = defineStore('onlineSources', () => {
 
   let worker: Worker | null = null
   let loadSeq = 0
+  /** scriptId → 主线程脚本初始化看门狗（防脚本同步死循环让 Worker 永不回包） */
+  const scriptLoadTimers = new Map<number, ReturnType<typeof setTimeout>>()
+  const SCRIPT_LOAD_WATCHDOG_MS = 35_000 // 略大于 Worker 内部 30s 初始化超时
 
   const pendingResolves = new Map<number, PendingResolve>()
   let resolveSeq = 0
@@ -63,6 +66,8 @@ export const useOnlineSourcesStore = defineStore('onlineSources', () => {
   const searchResults = ref<OnlineSearchRow[]>([])
   const searchErrors = ref<{ platform: string; message: string }[]>([])
   const searchRunning = ref(false)
+  /** 搜索请求序号：Enter 在搜索中仍可触发，只允许最后一次搜索写结果/清 loading */
+  let searchSeq = 0
   /** 下载中的结果行 key（platform:songmid）集合 */
   const downloadingKeys = ref(new Set<string>())
 
@@ -81,6 +86,7 @@ export const useOnlineSourcesStore = defineStore('onlineSources', () => {
     keyword: string,
     platforms: string[],
   ): Promise<{ count: number; allFailed: boolean }> {
+    const my = ++searchSeq
     searchRunning.value = true
     searchErrors.value = []
     try {
@@ -93,12 +99,13 @@ export const useOnlineSourcesStore = defineStore('onlineSources', () => {
           rows[i].coverToken = await coverToken(row.albumPic).catch(() => null)
         }),
       )
+      if (my !== searchSeq) return { count: rows.length, allFailed: false } // 过期搜索：不改状态、不弹全失败提示
       pruneCoverTokens(new Set(rows.map((r) => r.albumPic).filter((u): u is string => !!u)))
       searchResults.value = rows
       searchErrors.value = outcome.errors
       return { count: rows.length, allFailed: !rows.length && outcome.errors.length > 0 }
     } finally {
-      searchRunning.value = false
+      if (my === searchSeq) searchRunning.value = false
     }
   }
 
@@ -190,6 +197,7 @@ export const useOnlineSourcesStore = defineStore('onlineSources', () => {
     switch (msg.type) {
       case 'inited': {
         const scriptId = Number(msg.scriptId)
+        clearScriptLoadTimer(scriptId)
         // 白名单过滤（与洛雪 preload.js 一致：只保留已知源/音质/musicUrl 动作）
         const raw = (msg.sources ?? {}) as Record<string, { name?: string; type?: string; actions?: string[]; qualitys?: string[] }>
         const filtered: Record<string, OnlineSourceInfo> = {}
@@ -207,6 +215,7 @@ export const useOnlineSourcesStore = defineStore('onlineSources', () => {
       }
       case 'load-error': {
         const scriptId = Number(msg.scriptId)
+        clearScriptLoadTimer(scriptId)
         statusByScript.set(scriptId, 'error')
         const meta = scripts.value.find((s) => s.id === scriptId)
         toast(tr('online.scriptLoadFailed', { name: meta?.name ?? `#${scriptId}`, msg: String(msg.message ?? '') }), 'error')
@@ -273,7 +282,37 @@ export const useOnlineSourcesStore = defineStore('onlineSources', () => {
 
   // ---------- Worker 生命周期 ----------
 
+  function clearScriptLoadTimer(scriptId: number) {
+    const t = scriptLoadTimers.get(scriptId)
+    if (t !== undefined) {
+      clearTimeout(t)
+      scriptLoadTimers.delete(scriptId)
+    }
+  }
+
+  function clearAllScriptLoadTimers() {
+    for (const t of scriptLoadTimers.values()) clearTimeout(t)
+    scriptLoadTimers.clear()
+  }
+
+  /** Worker 整体不可用（脚本同步死循环、模块加载异常等）：终止并重置所有等待中的加载状态 */
+  function handleWorkerFatal(message: string) {
+    const loadingIds = [...statusByScript.entries()]
+      .filter(([, st]) => st === 'loading')
+      .map(([id]) => id)
+    const ids = loadingIds.length ? loadingIds : enabledScripts.value.map((s) => s.id)
+    terminateWorker()
+    for (const id of ids) statusByScript.set(id, 'error')
+    if (ids.length) {
+      const names = ids.map((id) => scripts.value.find((s) => s.id === id)?.name ?? `#${id}`).join('、')
+      toast(tr('online.scriptLoadFailed', { name: names, msg: message }), 'error')
+    }
+    api.frontendLog('error', `[online] worker 不可用: ${message}`).catch(() => {})
+  }
+
   function terminateWorker() {
+    ++loadSeq // 作废仍在运行的 startWorker 循环
+    clearAllScriptLoadTimers()
     if (worker) {
       worker.terminate()
       worker = null
@@ -290,8 +329,8 @@ export const useOnlineSourcesStore = defineStore('onlineSources', () => {
   }
 
   async function startWorker() {
-    const seq = ++loadSeq
     terminateWorker()
+    const seq = loadSeq
     const enabled = enabledScripts.value
     if (!enabled.length) return
     const w = new Worker(new URL('../worker/sourceWorker.ts', import.meta.url), { type: 'module' })
@@ -301,7 +340,11 @@ export const useOnlineSourcesStore = defineStore('onlineSources', () => {
       handleWorkerMessage(e)
     }
     w.onerror = (e) => {
-      api.frontendLog('error', `[online] worker error: ${e.message}`).catch(() => {})
+      e.preventDefault?.()
+      handleWorkerFatal(e.message || 'Worker 运行异常')
+    }
+    w.onmessageerror = () => {
+      if (w === worker) handleWorkerFatal('Worker 消息反序列化失败')
     }
     // 逐个装载（Worker 内部串行处理 load，互不干扰）
     for (const script of enabled) {
@@ -309,7 +352,8 @@ export const useOnlineSourcesStore = defineStore('onlineSources', () => {
       statusByScript.set(script.id, 'loading')
       try {
         const text = await api.sourceScriptGetScript(script.id)
-        worker?.postMessage({
+        if (seq !== loadSeq || !worker) return
+        worker.postMessage({
           type: 'load',
           scriptId: script.id,
           script: text,
@@ -321,7 +365,17 @@ export const useOnlineSourcesStore = defineStore('onlineSources', () => {
             homepage: script.homepage ?? undefined,
           },
         })
+        clearScriptLoadTimer(script.id)
+        scriptLoadTimers.set(
+          script.id,
+          setTimeout(() => {
+            if (w === worker && statusByScript.get(script.id) === 'loading') {
+              handleWorkerFatal(tr('online.resolveTimeout'))
+            }
+          }, SCRIPT_LOAD_WATCHDOG_MS),
+        )
       } catch (err) {
+        clearScriptLoadTimer(script.id)
         statusByScript.set(script.id, 'error')
         toast(tr('online.scriptLoadFailed', { name: script.name, msg: err instanceof Error ? err.message : String(err) }), 'error')
       }

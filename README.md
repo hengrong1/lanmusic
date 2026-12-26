@@ -98,8 +98,8 @@
 - **在线搜索（内置元数据）**：侧栏「在线音乐」页，关键词并发搜索**酷我 / 酷狗 / QQ / 网易**四家平台的公开搜索接口（与未登录状态在官方页面可见的数据同源），拿回曲目元信息（歌名 / 歌手 / 专辑 / 时长 / 封面）；逐平台独立线程，任一平台失败不影响其余（失败原因单独展示）。咪咕公开搜索接口存在风控暂不接入，其播放地址仍可由脚本解析
 - **音源脚本（洛雪自定义源协议兼容）**：设置 → 音源，支持**在线链接导入 / 粘贴文本 / 本地文件**三种方式，脚本头部注释（`@name/@description/@author/@version/@homepage`）自动解析；脚本列表展示版本、作者、支持的平台与音质，**勾选生效（单选：同时只能生效一个，勾选其它音源自动切换，取消勾选即全部停用）**，可删除 / 从来源链接更新（同一来源链接的新版本原地覆盖，不新增重复条目）。脚本在前端 **Worker 沙箱**内运行（`src/worker/sourceWorker.ts`）：无 DOM / 存储 / IPC，原生网络 API（fetch/XHR/WebSocket）已移除，只能经 `lx.request` 走 Rust 转发；`globalThis.lx` 兼容洛雪桌面版 API（`EVENT_NAMES` / `on` / `send` / `request` / `utils`：buffer、md5、aesEncrypt/aesDecrypt、rsaEncrypt、randomBytes、zlib inflate/deflate），请求返回值按洛雪 preload 同口径硬校验（http(s)、长度上限、lyric 结构）
 - **播放**：搜索结果一键播放 / 加入队列，走与洛雪相同的 `musicUrl` 解析链路（按平台路由到已就绪的脚本，音质可选 不限 / 128k / 320k / flac / flac24bit，脚本不支持时自动降级到其声明的最高档）；解析出的直链经 Rust 代理（`music://remote/{token}`）转发 Range 流，规避 WebView 跨域，**播放地址不落盘不入库**；在线曲目进统一播放队列（播放条 / 队列面板 / 播放页通用，含封面与歌词；歌词含翻译与罗马音副行（酷狗源为逐字歌词+逐字罗马音——KRC 解密，QQ 源为 QRC 逐字歌词（含翻译/罗马音副行，旧接口兜底行级 LRC），酷我/网易云为行级 LRC（网易云另带翻译/罗马音））），但不参与听歌统计、收藏与重启恢复（直链有时效，重启后不可还原）；播放失败停留原地不自动跳歌
-- **下载**：结果行「下载」按钮 → 系统保存对话框 → Rust 流式落盘（`online_download`，进度经 `online:download-progress` 事件，200ms 节流），文件名按「歌手 - 歌名.扩展名」消毒处理；完成后自动写标签（lofty：标题/艺人/专辑/年份 + 搜索结果封面嵌入 + 行级歌词 LRC，按实际格式选 ID3v2 / Vorbis / MP4 ilst，失败不阻塞下载）；设置 → 音源可配置下载目录与「默认下载到该目录」（勾选后静默下载不再弹保存对话框）；有歌词时同时落盘外置 .lrc sidecar（kg 逐字格式含罗马音/译文副行，应用读回自动还原逐字高亮）
-- **安全边界**：脚本装载失败（含初始化超时 30s、`inited` 未发送）会明确标记「失败」并不参与解析；每次只装载当前勾选生效的一个脚本（Worker 内 promise 链串行加载，独立作用域 + 独立 `lx` 实例）；解析结果按「脚本 | 平台 | 歌曲 | 音质」缓存 8 分钟并去重并发
+- **下载**：结果行「下载」按钮 → 系统保存对话框 → Rust 流式落盘（`online_download`，进度经 `online:download-progress` 事件，200ms 节流）。落盘先写同目录临时 `.part` 并校验非空、非 HTML/JSON 与音频魔数，按魔数纠正扩展名，完整同步后原子改名；同名时自动追加 ` (1)` 不覆盖既有文件，失败清理全部临时文件。完成后写标签（lofty：标题/艺人/专辑/年份 + 搜索结果封面嵌入 + 行级歌词 LRC，失败不阻塞下载）；设置 → 音源可配置下载目录与「默认下载到该目录」（勾选后静默下载不再弹保存对话框）；有歌词时同时落盘外置 .lrc sidecar（下载歌词与播放共用 kg/tx 内置逐字优先取词链，译文时间标签对齐主行起点以便读回折叠；单段词罗马音与双语译文在纯 LRC 中不可区分时省略罗马音而不串行）
+- **安全边界**：脚本装载失败（含初始化超时 30s、`inited` 未发送、主线程 35s 看门狗）会明确标记「失败」并不参与解析；每次只装载当前勾选生效的一个脚本（Worker 内 promise 链串行加载，独立作用域 + 独立 `lx` 实例；`inited` 在 handler 注册后才上报，消除就绪即点歌竞态）；原生 fetch/importScripts/indexedDB 等以不可配置自有属性覆盖为 `undefined`；解析结果按「脚本 | 平台 | 歌曲 | 音质」缓存 8 分钟并去重并发；主窗口 CSP 不含 `unsafe-eval`（外部模块 Worker 独立执行 `new Function` 无需页面放开 `unsafe-eval`）
 
 ### 支持的格式
 
@@ -186,9 +186,10 @@ powershell -ExecutionPolicy Bypass -File installer\build.ps1 -SkipBuild  # 跳�
 | `pnpm desktop` | 构建发布版可执行文件（Windows 安装包另走 `installer/build.ps1`） |
 | `pnpm typecheck` | 前端 TypeScript 类型检查（`vue-tsc --noEmit`） |
 | `pnpm test` | 运行 Rust 单元测试（`cargo test`） |
+| `pnpm test:unit` | 运行前端纯函数单测、真实 Chromium Worker 沙箱测试与播放器在线状态机集成测试（无头 Chromium，本机未装浏览器时自动跳过浏览器项） |
 | `pnpm clippy` | Rust lint 检查 |
 | `pnpm fmt` / `pnpm fmt:check` | Rust 代码格式化 / 仅检查 |
-| `pnpm verify` | 提交前一键校验（typecheck + test + clippy） |
+| `pnpm verify` | 提交前一键校验（typecheck + test:unit + test + clippy） |
 | `pnpm build` | 产物构建（含类型检查 + Vite 打包） |
 
 ## 目录结构
@@ -419,7 +420,7 @@ SQLite（WAL 模式，外键开启），建表与列迁移见 `src-tauri/src/db.
 **运行与调试**：
 - `pnpm start`（Rust 改动会自动重编译；前端 HMR 端口 1420/1421；Rust 日志在 dev 模式下同步输出到终端）
 - `pnpm test` — `scheme.rs` 中有跨平台 URI 解析的单测，改协议相关代码请补测试
-- 提交前跑 `pnpm verify`（typecheck + cargo test + clippy）
+- 提交前跑 `pnpm verify`（typecheck + 前端/Worker/播放器测试 + cargo test + clippy）
 - 后端日志：业务代码用 `log::info!/warn!/error!`（插件初始化见 `lib.rs`）；新增关键路径（扫描/播放/迁移/凭证）请同步补日志，别用 `println!`（release 版没有控制台，等于没打）。panic 有全局钩子兜底落日志（`lib.rs` setup 开头），不用为单个 expect 手动处理
 - 前端错误：`main.ts` 的 `installErrorGuard`（渲染错误/unhandledrejection）与 boot 兜底已自动经 `api.frontendLog` 转发到日志文件，无需手动打点；新代码里需要主动落日志时用 `api.frontendLog`，必须 `catch(() => {})` 吞掉转发失败，防止错误风暴
 
