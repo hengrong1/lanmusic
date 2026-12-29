@@ -809,11 +809,13 @@ pub fn get_tracks_by_ids(state: State<'_, AppState>, ids: Vec<i64>) -> Result<Ve
 }
 
 /// 文件夹视图：列出 `parent` 目录（相对来源根路径，空串/None = 根）下的**直接子目录**及曲目数。
+/// `source_id` 非空时只统计该音乐源（多来源时文件夹视图按来源分组浏览，避免不同来源的相对路径混在一起）；
 /// 前端用返回的 path 作为进入下一级的 parent，配合面包屑逐级浏览。
 #[tauri::command]
 pub fn query_folders(
     state: State<'_, AppState>,
     parent: Option<String>,
+    source_id: Option<i64>,
 ) -> Result<Vec<FolderItem>, String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
     let parent = parent.unwrap_or_default();
@@ -823,11 +825,12 @@ pub fn query_folders(
     let sql = "SELECT child, COUNT(*) FROM ( \
                    SELECT CASE WHEN instr(rest, '/') > 0 THEN substr(rest, 1, instr(rest, '/') - 1) ELSE '' END AS child \
                    FROM (SELECT CASE WHEN ?1 = '' THEN t.path ELSE substr(t.path, length(?1) + 2) END AS rest \
-                         FROM tracks t WHERE (?1 = '' OR t.path LIKE ?2 ESCAPE '\\')) \
+                         FROM tracks t WHERE (?1 = '' OR t.path LIKE ?2 ESCAPE '\\') \
+                           AND (?3 IS NULL OR t.source_id = ?3)) \
                ) WHERE child <> '' GROUP BY child ORDER BY child COLLATE PINYIN";
     let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
     let rows = stmt
-        .query_map(params![parent, pattern], |r| {
+        .query_map(params![parent, pattern, source_id], |r| {
             let name: String = r.get(0)?;
             let count: i64 = r.get(1)?;
             let path = if parent.is_empty() {
@@ -849,11 +852,12 @@ pub fn query_folders(
     Ok(items)
 }
 
-/// 文件夹视图：`folder` 目录下**直接存放**的曲目（不含子目录）。
+/// 文件夹视图：`folder` 目录下**直接存放**的曲目（不含子目录）；`source_id` 非空时只查该音乐源。
 #[tauri::command]
 pub fn query_tracks_by_folder(
     state: State<'_, AppState>,
     folder: Option<String>,
+    source_id: Option<i64>,
 ) -> Result<Vec<Track>, String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
     let folder = folder.unwrap_or_default();
@@ -861,12 +865,13 @@ pub fn query_tracks_by_folder(
     let pattern = format!("{}/%", crate::search::like_escape(&folder));
     let sql = format!(
         "{TRACK_SELECT} WHERE (?1 = '' OR t.path LIKE ?2 ESCAPE '\\') \
+         AND (?3 IS NULL OR t.source_id = ?3) \
          AND instr(CASE WHEN ?1 = '' THEN t.path ELSE substr(t.path, length(?1) + 2) END, '/') = 0 \
          ORDER BY t.path COLLATE PINYIN"
     );
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
     let mut items: Vec<Track> = stmt
-        .query_map(params![folder, pattern], row_track)
+        .query_map(params![folder, pattern, source_id], row_track)
         .map_err(|e| e.to_string())?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;

@@ -7,7 +7,11 @@
    WKWebView 根滚动视图在列表滚到顶后继续向下拉动会整页「橡皮筋」回弹，把文档整体下移、
    露出窗口底色（跟随系统外观的 windowBackgroundColor：暗色主题 + 浅色系统就是一条灰带）。
    - 文档自身不滚动（桌面应用高度固定，各视图自己内部滚动）；
-   - overscroll-behavior: none 全局禁止滚动链：列表到边界即停，不把剩余滚动甩给根视图；
+   - overscroll-behavior: none 只加在根与真正的滚动容器上：禁止滚动链，列表到边界即停，
+     不把剩余滚动甩给根视图；
+   - ⚠️ 不能用 `* { overscroll-behavior: none }` 通配：Chromium/WebView2 下后代元素也设为 none
+     时，滚轮命中的是列表行等子元素，滚动事件无法驱动祖先滚动容器（表现为「整个列表滚不动」，
+     2026-12-26 实测）；
    - html 底色跟 App 根容器一致，万一仍有残余回弹也只见主题底色而非系统灰。 */
 html,
 body {
@@ -16,7 +20,11 @@ body {
   overflow: hidden;
   overscroll-behavior: none;
 }
-* {
+.overflow-auto,
+.overflow-y-auto,
+.overflow-x-auto,
+.overflow-scroll,
+.overflow-y-scroll {
   overscroll-behavior: none;
 }
 html {

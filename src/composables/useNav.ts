@@ -22,6 +22,7 @@ export function routeKeyOf(r: NavRoute): string {
     r.recent ? 1 : 0,
     r.favorites ? 1 : 0,
     r.folderPath ?? '',
+    r.folderSourceId ?? '',
     r.section ?? '',
   ].join('\u0001')
 }
@@ -51,6 +52,7 @@ export function useNav() {
       a.recent === b.recent &&
       a.favorites === b.favorites &&
       a.folderPath === b.folderPath &&
+      a.folderSourceId === b.folderSourceId &&
       a.section === b.section
     )
   }

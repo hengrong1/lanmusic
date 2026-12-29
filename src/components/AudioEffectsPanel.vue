@@ -3,7 +3,6 @@ import { computed, ref } from 'vue'
 import { isOnlineTrack } from '@/types'
 import { useI18n } from 'vue-i18n'
 import { BaseSwitch, BaseButton, BaseSlider } from '@/components/ui'
-import EqualizerPanel from '@/components/EqualizerPanel.vue'
 import { normEnabled, setNormalizeEnabled, setNormalizeGain } from '@/composables/useAudioGraph'
 import { useSleepTimer, SLEEP_PRESETS } from '@/composables/useSleepTimer'
 import { useMediaControls } from '@/composables/useMediaControls'
@@ -116,8 +115,7 @@ function onMacTouchBar(v: boolean) {
 
 <template>
   <div class="space-y-6 select-none">
-    <!-- 均衡器（面板组件与播放页均衡器弹窗共用） -->
-    <EqualizerPanel />
+    <!-- 均衡器仅通过播放页弹窗（SettingsDialogHost）调节，不再在设置页展示 -->
 
     <!-- 音量归一化 -->
     <section>

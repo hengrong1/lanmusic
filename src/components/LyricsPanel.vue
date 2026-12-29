@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { PlayIcon as Play } from '@solar-icons/vue/bold/play'
 import { usePlayerStore } from '@/stores/player'
 import { lyricSmoothOn, reduceMotion } from '@/composables/useMotionPrefs'
+import { useFullscreen } from '@/composables/useFullscreen'
 import { useI18n } from 'vue-i18n'
 import KaraokeWords from '@/components/KaraokeWords.vue'
 
@@ -53,16 +54,21 @@ const jumpTip = (time: number, text?: string) =>
 
 /**
  * 歌词字号随与当前行的距离阶梯递减（px）：[当前行, ±1, ±2, ±3, ±4]，更远的行保持末档。
- * 行高仍由 text-base 固定，滚动布局不随字号变化跳动。
+ * 行高仍由 text-base 固定，滚动布局不随字号变化跳动。全屏时整体放大一档，远距离观看更舒适。
  */
+const { isFullscreen } = useFullscreen()
 const LYRIC_FONT_STEPS = [20, 18, 16.5, 15.5, 15]
-const LYRIC_BASE_PX = 16
+const LYRIC_FONT_BASE_PX = 16
+const LYRIC_FONT_STEPS_FS = [26, 23.5, 21, 19.5, 18.5]
+const LYRIC_FONT_BASE_PX_FS = 20
 function lyricFontSize(i: number, hasText: string | undefined): string | undefined {
   if (!hasText) return undefined // 间奏占位行保持原有小字号
+  const fullscreen = isFullscreen.value
+  const steps = fullscreen ? LYRIC_FONT_STEPS_FS : LYRIC_FONT_STEPS
   const active = player.activeLyricIndex
-  if (active < 0) return `${LYRIC_BASE_PX}px` // 尚无激活行（未开播）：全部基础字号
+  if (active < 0) return `${fullscreen ? LYRIC_FONT_BASE_PX_FS : LYRIC_FONT_BASE_PX}px` // 尚无激活行（未开播）：全部基础字号
   const d = Math.abs(i - active)
-  const px = d < LYRIC_FONT_STEPS.length ? LYRIC_FONT_STEPS[d] : LYRIC_FONT_STEPS[LYRIC_FONT_STEPS.length - 1]
+  const px = d < steps.length ? steps[d] : steps[steps.length - 1]
   return `${px}px`
 }
 
@@ -70,9 +76,12 @@ function lyricFontSize(i: number, hasText: string | undefined): string | undefin
 const pad = ref(0)
 let resizeObserver: ResizeObserver | null = null
 function updatePad() {
-  if (container.value) {
-    pad.value = Math.max(0, container.value.clientHeight / 2 - 20)
-  }
+  if (!container.value) return
+  const next = Math.max(0, container.value.clientHeight / 2 - 20)
+  if (next !== pad.value) pad.value = next
+  // 容器尺寸变化（进出全屏 / 窗口缩放）会改变上下占位与字号，必须重新把当前行拉回可视区中心，
+  // 否则旧 scrollTop 在新布局里会落到错误位置（播放行跑出可视区）
+  void nextTick(() => scrollToActive(true))
 }
 onMounted(() => {
   updatePad()
@@ -81,20 +90,23 @@ onMounted(() => {
 })
 onBeforeUnmount(() => resizeObserver?.disconnect())
 
-function scrollToActive() {
+function scrollToActive(instant = false) {
   // 用户 8s 内手动滚动过：暂停自动跟随，避免想往上翻看歌词时被拽回来
-  if (Date.now() - lastManualScroll < FOLLOW_RESUME_MS) return
+  // （布局重算的强制归位不受此限制，保证当前播放行始终在可视区）
+  if (!instant && Date.now() - lastManualScroll < FOLLOW_RESUME_MS) return
   const idx = player.activeLyricIndex
   if (idx < 0 || !container.value || !player.lyricsLines) return
   const el = container.value.querySelector(`[data-idx="${idx}"]`) as HTMLElement | null
   if (!el) return
   const target = el.offsetTop - container.value.clientHeight / 2 + el.clientHeight / 2
-  // 减弱动画 / 关闭歌词平滑滚动（设置 → 外观 → 动效）：直接跳到位
-  const smooth = lyricSmoothOn.value && !reduceMotion.value
-  container.value.scrollTo({ top: Math.max(0, target), behavior: smooth ? 'smooth' : 'auto' })
+  // 减弱动画 / 关闭歌词平滑滚动（设置 → 外观 → 动效）或布局重算：直接跳到位
+  const smooth = !instant && lyricSmoothOn.value && !reduceMotion.value
+  container.value.scrollTo({ top: Math.max(0, target), behavior: smooth ? 'smooth' : 'instant' })
 }
 
 watch(() => player.activeLyricIndex, () => void nextTick(scrollToActive))
+// 进出全屏：字号阶梯与行距同时切换，等 DOM 更新后立即重新居中当前行
+watch(isFullscreen, () => void nextTick(() => scrollToActive(true)))
 // 歌词行加载完成 / 切歌后立即定位到当前行（并恢复自动跟随）
 watch(
   () => player.lyricsLines,
@@ -130,7 +142,10 @@ onMounted(() => void nextTick(scrollToActive))
         :key="i"
         :data-idx="i"
         class="relative flex items-center"
-        :class="[line.text ? 'py-2.5' : 'py-0.5', props.focusHidden ? '' : 'group']"
+        :class="[
+          line.text ? (isFullscreen ? 'py-3' : 'py-2.5') : 'py-0.5',
+          props.focusHidden ? '' : 'group',
+        ]"
       >
         <!-- 左侧跳转按钮：悬停到该行时才显示（淡入 + 右滑入），点击跳转；歌词文字本身不响应点击。
              按钮形状底色/描边用歌词强调色半透明，hover 加深，见 .lyric-jump 样式。
@@ -200,8 +215,8 @@ onMounted(() => void nextTick(scrollToActive))
       <p
         v-for="(line, i) in player.lyricsPlain"
         :key="i"
-        class="py-1.5 text-sm leading-relaxed text-zinc-500 dark:text-zinc-400"
-        :class="align === 'left' ? 'text-left' : 'text-center'"
+        class="py-1.5 leading-relaxed text-zinc-500 dark:text-zinc-400"
+        :class="[align === 'left' ? 'text-left' : 'text-center', isFullscreen ? 'text-base' : 'text-sm']"
       >
         {{ line }}
       </p>

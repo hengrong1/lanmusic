@@ -24,6 +24,7 @@ import logo from '@/assets/logo.png'
 import { useLibraryStore } from '@/stores/library'
 import { useNav } from '@/composables/useNav'
 import { useSidebar } from '@/composables/useSidebar'
+import { useSidebarEntries } from '@/composables/useSidebarEntries'
 import { toast } from '@/composables/useToast'
 import { confirmDialog } from '@/composables/useConfirm'
 import { IS_MAC } from '@/utils/platform'
@@ -155,19 +156,33 @@ interface NavEntry {
 }
 
 const { statsEnabled } = useStatsEntry()
+const { visibility: entryVisibility } = useSidebarEntries()
 
-const entries = computed<NavEntry[]>(() => [
-  { route: { view: 'tracks' }, tid: 'tracks', label: t('library.allTracks'), icon: Music, iconActive: MusicBold, count: () => library.stats.tracks },
-  { route: { view: 'tracks', favorites: true }, tid: 'favorites', label: t('library.myFavorites'), icon: Heart, iconActive: HeartBold, count: () => library.stats.favorites, heart: true },
-  { route: { view: 'albums' }, tid: 'albums', label: t('library.albums'), icon: Disc3, iconActive: Disc3Bold, count: () => library.stats.albums },
-  { route: { view: 'artists' }, tid: 'artists', label: t('library.artists'), icon: Mic, iconActive: MicBold, count: () => library.stats.artists },
-  { route: { view: 'tracks', recent: true }, tid: 'recent', label: t('nav.recent'), icon: History, iconActive: HistoryBold },
-  { route: { view: 'folder' }, tid: 'folder', label: t('nav.folder'), icon: Folder2, iconActive: Folder2Bold },
-  // 在线音乐：关键词搜索（平台公开接口元数据）+ 音源脚本取播放地址（见 stores/onlineSources.ts）
-  { route: { view: 'online' }, tid: 'online', label: t('nav.online'), icon: Globe, iconActive: GlobeBold },
-  // 听歌统计入口默认隐藏（设置 → 通用可开启）；统计流水始终在记录，开关只控制入口显示
-  ...(statsEnabled.value ? [{ route: { view: 'stats' as const }, tid: 'stats', label: t('nav.stats'), icon: GraphUp, iconActive: GraphUpBold }] : []),
-])
+const entries = computed<NavEntry[]>(() => {
+  const v = entryVisibility.value
+  return [
+    { route: { view: 'tracks' }, tid: 'tracks', label: t('library.allTracks'), icon: Music, iconActive: MusicBold, count: () => library.stats.tracks },
+    { route: { view: 'tracks', favorites: true }, tid: 'favorites', label: t('library.myFavorites'), icon: Heart, iconActive: HeartBold, count: () => library.stats.favorites, heart: true },
+    ...(v.albums
+      ? [{ route: { view: 'albums' } as const, tid: 'albums', label: t('library.albums'), icon: Disc3, iconActive: Disc3Bold, count: () => library.stats.albums }]
+      : []),
+    ...(v.artists
+      ? [{ route: { view: 'artists' } as const, tid: 'artists', label: t('library.artists'), icon: Mic, iconActive: MicBold, count: () => library.stats.artists }]
+      : []),
+    ...(v.recent
+      ? [{ route: { view: 'tracks', recent: true } as const, tid: 'recent', label: t('nav.recent'), icon: History, iconActive: HistoryBold }]
+      : []),
+    ...(v.folder
+      ? [{ route: { view: 'folder' } as const, tid: 'folder', label: t('nav.folder'), icon: Folder2, iconActive: Folder2Bold }]
+      : []),
+    // 在线音乐：关键词搜索（平台公开接口元数据）+ 音源脚本取播放地址（见 stores/onlineSources.ts）
+    ...(v.online
+      ? [{ route: { view: 'online' } as const, tid: 'online', label: t('nav.online'), icon: Globe, iconActive: GlobeBold }]
+      : []),
+    // 听歌统计入口默认隐藏（设置 → 通用可开启）；统计流水始终在记录，开关只控制入口显示
+    ...(statsEnabled.value ? [{ route: { view: 'stats' as const }, tid: 'stats', label: t('nav.stats'), icon: GraphUp, iconActive: GraphUpBold }] : []),
+  ]
+})
 
 /** 导航图标配色：默认跟随主题色（violet），喜欢入口固定红色系（悬停/选中红，未选中中性灰） */
 function navIconClass(e: NavEntry): string {

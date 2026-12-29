@@ -61,11 +61,39 @@ export const useOnlineSourcesStore = defineStore('onlineSources', () => {
 
   // ---- 在线搜索状态（跨视图保留：视图切换销毁重建组件，本地状态会被清空）----
   const searchKeyword = ref('')
-  /** 搜索平台选择；空数组 = 未选择过，视图按默认平台渲染 */
-  const searchPlatforms = ref<string[]>([])
+  /** 搜索平台标签的勾选状态（本机持久化，重启后保留；空数组 = 未选择过，视图按默认平台渲染） */
+  const SEARCH_PLATFORMS_STORAGE_KEY = 'lm.onlineSearchPlatforms'
+  function loadSearchPlatforms(): string[] {
+    try {
+      if (typeof localStorage === 'undefined') return []
+      const raw = localStorage.getItem(SEARCH_PLATFORMS_STORAGE_KEY)
+      if (!raw) return []
+      const parsed: unknown = JSON.parse(raw)
+      if (!Array.isArray(parsed)) return []
+      return parsed.filter(
+        (v): v is string => typeof v === 'string' && (ALL_SOURCES as readonly string[]).includes(v),
+      )
+    } catch {
+      return []
+    }
+  }
+  const searchPlatforms = ref<string[]>(loadSearchPlatforms())
+  watch(
+    searchPlatforms,
+    (v) => {
+      try {
+        localStorage.setItem(SEARCH_PLATFORMS_STORAGE_KEY, JSON.stringify(v))
+      } catch {
+        /* 存储不可用时仅本次会话生效 */
+      }
+    },
+    { deep: true },
+  )
   const searchResults = ref<OnlineSearchRow[]>([])
   const searchErrors = ref<{ platform: string; message: string }[]>([])
   const searchRunning = ref(false)
+  /** 是否已执行过至少一次搜索：区分「尚未搜索」的引导空态与「搜索无结果」空态 */
+  const searchPerformed = ref(false)
   /** 搜索请求序号：Enter 在搜索中仍可触发，只允许最后一次搜索写结果/清 loading */
   let searchSeq = 0
   /** 下载中的结果行 key（platform:songmid）集合 */
@@ -88,6 +116,7 @@ export const useOnlineSourcesStore = defineStore('onlineSources', () => {
   ): Promise<{ count: number; allFailed: boolean }> {
     const my = ++searchSeq
     searchRunning.value = true
+    searchPerformed.value = true
     searchErrors.value = []
     try {
       const outcome = await api.onlineSearch(keyword, platforms, 20)
@@ -617,6 +646,7 @@ export const useOnlineSourcesStore = defineStore('onlineSources', () => {
     searchResults,
     searchErrors,
     searchRunning,
+    searchPerformed,
     downloadingKeys,
     searchOnline,
     coverToken,

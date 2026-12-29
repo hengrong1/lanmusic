@@ -1,5 +1,6 @@
 allowBuilds:
   core-js: true
+  plyr: true
 minimumReleaseAgeExclude:
   - '@lucide/vue@1.38.0'
   - '@tauri-apps/plugin-dialog@2.7.3'

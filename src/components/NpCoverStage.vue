@@ -4,6 +4,7 @@ import { usePlayerStore } from '@/stores/player'
 import { useAmbient } from '@/composables/useAmbient'
 import { useSkin, useSpectrumMode } from '@/composables/useSkin'
 import { reduceMotion } from '@/composables/useMotionPrefs'
+import { useFullscreen } from '@/composables/useFullscreen'
 import { ensureAnalyser, readSpectrum } from '@/composables/useSpectrum'
 import { coverUrl, onlineCoverUrl } from '@/api/scheme'
 import CoverImg from '@/components/CoverImg.vue'
@@ -33,6 +34,22 @@ const ambientSrc = computed(() => {
 })
 watch(ambientSrc, () => (ambientLoaded.value = false))
 
+/** 当前封面原图短边（物理像素）：全屏放大时按它限幅，避免超过原图分辨率导致发糊 */
+const naturalSide = ref(0)
+watch(
+  ambientSrc,
+  (src) => {
+    naturalSide.value = 0
+    if (!src) return
+    const img = new Image()
+    img.onload = () => {
+      if (ambientSrc.value === src) naturalSide.value = Math.max(img.naturalWidth, img.naturalHeight)
+    }
+    img.src = src
+  },
+  { immediate: true },
+)
+
 // ---- 封面尺寸：恒为正方形，边长 = min(容器宽, 容器高, maxSize)，ResizeObserver 实测 ----
 // 不用 aspect-square + w-full/max-h 组合：宽高比失衡的容器（如上下布局）会把它压成矩形，
 // 而粒子数学假设封面是居中正方形，必须共用同一个边长。
@@ -47,11 +64,19 @@ onMounted(() => {
   if (coverBox.value) resizeObserver.observe(coverBox.value)
 })
 onBeforeUnmount(() => resizeObserver?.disconnect())
+const { isFullscreen } = useFullscreen()
 const coverSide = computed(() => {
   const { w, h } = boxSize.value
   // 圆形粒子激活时封面只占容器高的 ~75%，其余留给粒子环呼吸（环带太窄会糊成一团）
   const heightCap = spectrumMode.value === 'particles' ? h * 0.75 : h
-  return Math.max(0, Math.min(w, heightCap, props.maxSize))
+  // 全屏时按容器放大，但显示尺寸不超过封面原图物理像素 ÷ DPR：既比普通窗口大，又不把低清封面拉糊；
+  // 原图特别大时以容器短边 85% 为上限，保留留白
+  const dpr = window.devicePixelRatio || 1
+  const sharpCap = naturalSide.value > 0 ? naturalSide.value / dpr : props.maxSize * 1.5
+  const sizeCap = isFullscreen.value
+    ? Math.max(props.maxSize, Math.min(Math.min(w, h) * 0.85, sharpCap))
+    : props.maxSize
+  return Math.max(0, Math.min(w, heightCap, sizeCap))
 })
 
 /** 氛围层边长：封面 × 1.4，模糊后自然向外晕开 */

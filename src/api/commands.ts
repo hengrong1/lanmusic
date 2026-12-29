@@ -88,9 +88,10 @@ export const api = {  // 来源管理
   getStreamUrl: (id: number) => invoke<string>('get_stream_url', { id }),
   libraryStats: () => invoke<LibraryStats>('library_stats'),
   // 文件夹视图：列出 parent 目录（null = 根）下的直接子目录；列出某目录下直接存放的曲目
-  queryFolders: (parent: string | null) => invoke<FolderItem[]>('query_folders', { parent }),
-  queryTracksByFolder: (folder: string | null) =>
-    invoke<Track[]>('query_tracks_by_folder', { folder }),
+  queryFolders: (parent: string | null, sourceId?: number | null) =>
+    invoke<FolderItem[]>('query_folders', { parent, sourceId: sourceId ?? null }),
+  queryTracksByFolder: (folder: string | null, sourceId?: number | null) =>
+    invoke<Track[]>('query_tracks_by_folder', { folder, sourceId: sourceId ?? null }),
 
   // 其他
   /** 显示并聚焦主窗口（桌面歌词浮窗「显示主界面」按钮） */

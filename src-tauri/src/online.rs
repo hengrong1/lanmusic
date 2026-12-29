@@ -38,6 +38,7 @@ const IMAGE_CAP: u64 = 8 * 1024 * 1024;
 /// 在线导入脚本的大小上限（洛雪脚本通常几十 KB）
 const SCRIPT_CAP: u64 = 2 * 1024 * 1024;
 /// 在线转码全量源文件上限（超过直接拒绝，绝不截断后当成完整曲转码缓存）
+#[cfg(target_os = "macos")]
 pub const REMOTE_TRANSCODE_MAX_BYTES: u64 = 150 * 1024 * 1024;
 /// 单个在线下载文件的磁盘安全上限（防无限流写满磁盘）
 const MAX_DOWNLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -46,6 +47,7 @@ const MAX_DOWNLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const DOWNLOAD_PROGRESS_EVENT: &str = "online:download-progress";
 
 /// 无损在线流转码事件（phase=start/done，前端据此展示「转码中」反馈）
+#[cfg(target_os = "macos")]
 pub const TRANSCODE_EVENT: &str = "online:transcode";
 
 fn encode_query(s: &str) -> String {
@@ -64,6 +66,7 @@ pub struct ProxyTarget {
     /// 曲目身份（脚本|平台|歌 id|音质）。同一首歌重复播放时脚本可能返回不同的
     /// 签名直链、且播放 token 每次都会换新，按 URL/token 做缓存键都会 miss
     /// 导致重新下载转码；按曲目身份则稳定命中。None = 退回按 URL。
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub cache_key: Option<String>,
     /// 登记时刻（TTL 惰性清理用，见 `proxy_target`）
     created_at: Instant,
@@ -189,8 +192,10 @@ pub fn release_proxy_target(token: &str) {
 
 /// 首块嗅探为 FLAC/Ogg 的 token 集合（macOS WKWebView 无法解码，需转码为 WAV）。
 /// 标记后该 token 的后续 Range 分块直接从转码缓存 WAV 供流，不再重复下载源文件。
+#[cfg(target_os = "macos")]
 static TRANSCODE_TOKENS: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
 
+#[cfg(target_os = "macos")]
 pub fn mark_proxy_transcode(token: &str) {
     TRANSCODE_TOKENS
         .get_or_init(|| Mutex::new(std::collections::HashSet::new()))
@@ -199,6 +204,7 @@ pub fn mark_proxy_transcode(token: &str) {
         .map(|mut set| set.insert(token.to_string()));
 }
 
+#[cfg(target_os = "macos")]
 pub fn proxy_transcode_marked(token: &str) -> bool {
     TRANSCODE_TOKENS
         .get_or_init(|| Mutex::new(std::collections::HashSet::new()))
@@ -208,6 +214,7 @@ pub fn proxy_transcode_marked(token: &str) -> bool {
 }
 
 /// 全量下载远程文件（在线转码用；超过 150MB 明确报错，绝不静默截断后当完整曲转码）
+#[cfg(target_os = "macos")]
 pub fn fetch_remote_full(url: &str, headers: &[(String, String)]) -> Result<Vec<u8>, String> {
     validate_proxy_url(url)?;
     validate_headers(headers)?;

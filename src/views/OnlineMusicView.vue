@@ -71,7 +71,7 @@ function qualityLabel(q: string): string {
       return q
   }
 }
-const quality = ref(localStorage.getItem(LS_QUALITY) ?? '320k')
+const quality = ref(localStorage.getItem(LS_QUALITY) ?? 'any')
 function onQualityChange(v: string | number) {
   quality.value = String(v)
   localStorage.setItem(LS_QUALITY, quality.value)
@@ -87,6 +87,7 @@ const {
   searchResults: results,
   searchErrors,
   searchRunning: searching,
+  searchPerformed,
   downloadingKeys: downloading,
 } = storeToRefs(online)
 
@@ -351,6 +352,16 @@ function goSourceSettings() {
             class="w-40 shrink-0"
             @update:model-value="onQualityChange"
           />
+          <BaseButton
+            variant="outline"
+            size="sm"
+            :icon="SettingsIconComp"
+            :aria-label="$t('online.sourceSettings')"
+            v-tooltip="$t('online.sourceSettings')"
+            @click="goSourceSettings"
+          >
+            {{ $t('online.sourceSettings') }}
+          </BaseButton>
         </div>
       </div>
       <div class="flex items-center gap-2">
@@ -359,6 +370,7 @@ function goSourceSettings() {
           :placeholder="$t('online.searchPlaceholder')"
           :icon="Search"
           class="max-w-md flex-1"
+          autocomplete="off"
           @keydown.enter="doSearch"
         />
         <BaseButton :loading="searching" :disabled="!keyword.trim()" @click="doSearch">
@@ -523,7 +535,18 @@ function goSourceSettings() {
           </div>
         </div>
         <div v-else class="flex h-full items-center justify-center">
-          <EmptyState :icon="MusicNote" :title="$t('online.emptyTitle')" :description="$t('online.emptyHint')" />
+          <EmptyState
+            v-if="!searchPerformed"
+            :icon="MusicNote"
+            :title="$t('online.idleTitle')"
+            :description="$t('online.idleHint')"
+          />
+          <EmptyState
+            v-else
+            :icon="MusicNote"
+            :title="$t('online.emptyTitle')"
+            :description="$t('online.emptyHint')"
+          />
         </div>
       </template>
     </div>

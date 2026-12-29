@@ -6,7 +6,6 @@ import { getVersion } from '@tauri-apps/api/app'
 import { downloadDir as sysDownloadDir } from '@tauri-apps/api/path'
 import { DatabaseIcon as HardDriveBold } from '@solar-icons/vue/bold/database'
 import { GlobeIcon as GlobeBold } from '@solar-icons/vue/bold/globe'
-import { MagnifierIcon as SearchBold } from '@solar-icons/vue/bold/magnifier'
 import { PaletteIcon as PaletteBold } from '@solar-icons/vue/bold/palette'
 import { PlayIcon as PlayBold } from '@solar-icons/vue/bold/play'
 import { MusicNote2Icon as MusicNoteBold } from '@solar-icons/vue/bold/music-note-2'
@@ -20,7 +19,6 @@ import { GlobeIcon as Globe } from '@solar-icons/vue/linear/globe'
 import { InfoCircleIcon as InfoCircle } from '@solar-icons/vue/linear/info-circle'
 import { GalleryIcon as ImageIcon } from '@solar-icons/vue/linear/gallery'
 import { DatabaseIcon as HardDrive } from '@solar-icons/vue/linear/database'
-import { MagnifierIcon as Search } from '@solar-icons/vue/linear/magnifier'
 import { PaletteIcon as Palette } from '@solar-icons/vue/linear/palette'
 import { PlayIcon as Play } from '@solar-icons/vue/linear/play'
 import { MusicNote2Icon as MusicNote } from '@solar-icons/vue/linear/music-note-2'
@@ -28,6 +26,7 @@ import { RefreshIcon as LoaderCircle } from '@solar-icons/vue/linear/refresh'
 import { RestartIcon as RotateCcw } from '@solar-icons/vue/linear/restart'
 import { RefreshIcon as RefreshCw } from '@solar-icons/vue/linear/refresh'
 import { SettingsIcon as Settings } from '@solar-icons/vue/linear/settings'
+import { ArrowRightUpIcon as ArrowRightUp } from '@solar-icons/vue/linear/arrow-right-up'
 import { SubtitlesIcon as Subtitles } from '@solar-icons/vue/linear/subtitles'
 import { TrashBin2Icon as Trash2 } from '@solar-icons/vue/linear/trash-bin-2'
 import { useLibraryStore } from '@/stores/library'
@@ -52,10 +51,10 @@ import { useBackground } from '@/composables/useBackground'
 import { getPreventSleep, setPreventSleepSetting } from '@/composables/usePowerGuard'
 import { useUpdater } from '@/composables/useUpdater'
 import { useStatsEntry } from '@/composables/useStatsEntry'
+import { useSidebarEntries, type SidebarEntryKey } from '@/composables/useSidebarEntries'
 import { useNav } from '@/composables/useNav'
 import { useRouteScroll } from '@/composables/useRouteScroll'
 import AudioEffectsPanel from '@/components/AudioEffectsPanel.vue'
-import SearchSettingsPanel from '@/components/SearchSettingsPanel.vue'
 import LyricsSettingsPanel from '@/components/LyricsSettingsPanel.vue'
 import MergedArtistsDialog from '@/components/MergedArtistsDialog.vue'
 import {
@@ -86,6 +85,7 @@ import {
   BaseSwitch,
   BaseSelect,
   BaseTagInput,
+  BaseTextarea,
 } from '@/components/ui'
 import type { ButtonGroupItem, SelectOption } from '@/components/ui'
 import { errorText } from '@/i18n/error'
@@ -98,7 +98,7 @@ const player = usePlayerStore()
 const { t, locale } = useI18n()
 
 // ---- 锚点目录：七个分类纵向铺开；顶部目录点击滚动跳转，滚动时反向高亮当前分区 ----
-const CATEGORY_IDS = ['library', 'online', 'appearance', 'playback', 'audio', 'search', 'lyrics', 'general'] as const
+const CATEGORY_IDS = ['library', 'online', 'appearance', 'playback', 'audio', 'lyrics', 'general'] as const
 /** 与 NavRoute.section 同源（types.ts SettingsSectionId）：别处跳转设置页时按分区滚动 */
 type CategoryId = SettingsSectionId
 const SECTION_ID_PREFIX = 'settings-section-'
@@ -124,7 +124,6 @@ const categories = computed(() => [
   { id: 'appearance' as const, icon: Palette, iconActive: PaletteBold, label: t('settings.appearance'), desc: t('settings.appearanceDesc') },
   { id: 'playback' as const, icon: Play, iconActive: PlayBold, label: t('settings.playback'), desc: t('settings.playbackDesc') },
   { id: 'audio' as const, icon: MusicNote, iconActive: MusicNoteBold, label: t('settings.audio'), desc: t('settings.audioDesc') },
-  { id: 'search' as const, icon: Search, iconActive: SearchBold, label: t('settings.search'), desc: t('settings.searchDesc') },
   { id: 'lyrics' as const, icon: Subtitles, iconActive: SubtitlesBold, label: t('settings.lyrics'), desc: t('settings.lyricsDesc') },
   { id: 'general' as const, icon: Settings, iconActive: SettingsBold, label: t('settings.general'), desc: t('settings.generalDesc') },
 ])
@@ -369,6 +368,12 @@ function removeScript(s: { id: number; name: string }) {
 
 function openHomepage(s: { homepage: string | null }) {
   if (s.homepage && /^https?:\/\//.test(s.homepage)) void openUrl(s.homepage).catch(() => {})
+}
+
+/** 洛雪官方在线音源列表（用户从这里复制音源链接，再用「导入音源」导入） */
+const LX_SOURCES_URL = 'https://lxmusic.app/sources'
+function openLxSources() {
+  void openUrl(LX_SOURCES_URL).catch(() => {})
 }
 
 // ---- 快捷键（应用内 + 全局，见 useShortcuts.ts）----
@@ -792,6 +797,29 @@ function setStatsEntry(v: boolean) {
   _setStatsEnabled(v)
   // 关闭入口时若正停在统计页，跳回全部歌曲（侧栏入口已隐藏，避免停留在不可达页面）
   if (!v && nav.current.value.view === 'stats') nav.go({ view: 'tracks' })
+}
+
+// ---- 侧栏入口显隐（专辑 / 艺人 / 最近播放 / 文件夹 / 在线音乐，见 useSidebarEntries）----
+const { visibility: sidebarEntryVisibility, setEntryVisible } = useSidebarEntries()
+const sidebarEntryItems = computed<{ id: SidebarEntryKey; label: string }[]>(() => [
+  { id: 'albums', label: t('library.albums') },
+  { id: 'artists', label: t('library.artists') },
+  { id: 'recent', label: t('nav.recent') },
+  { id: 'folder', label: t('nav.folder') },
+  { id: 'online', label: t('nav.online') },
+])
+function setSidebarEntryVisible(id: SidebarEntryKey, v: boolean) {
+  setEntryVisible(id, v)
+  if (v) return
+  // 关闭入口时若正停在该页，跳回全部歌曲（避免停留在侧栏不可达的页面）；口径同听歌统计入口
+  const r = nav.current.value
+  const onHiddenPage =
+    (id === 'albums' && r.view === 'albums') ||
+    (id === 'artists' && r.view === 'artists') ||
+    (id === 'recent' && r.view === 'tracks' && !!r.recent) ||
+    (id === 'folder' && r.view === 'folder') ||
+    (id === 'online' && r.view === 'online')
+  if (onHiddenPage) nav.go({ view: 'tracks' })
 }
 
 /** 重新运行首次启动引导（清 DB 标记后重载，便于回看或演示） */
@@ -1526,9 +1554,20 @@ const showWebdavLimits = computed(() => showWebdav.value || library.sources.some
               <h2 class="text-lg font-semibold text-zinc-900 dark:text-zinc-50">{{ t('settings.online') }}</h2>
               <p class="mt-0.5 text-xs text-zinc-400">{{ t('settings.onlineDesc') }}</p>
             </div>
-            <BaseButton size="sm" :icon="Plus" :loading="importing" :disabled="importing" @click="openImport">
-              {{ t('online.import') }}
-            </BaseButton>
+            <div class="flex shrink-0 items-center gap-2">
+              <BaseButton
+                size="sm"
+                variant="outline"
+                :icon="ArrowRightUp"
+                v-tooltip="LX_SOURCES_URL"
+                @click="openLxSources"
+              >
+                {{ t('online.lxSources') }}
+              </BaseButton>
+              <BaseButton size="sm" :icon="Plus" :loading="importing" :disabled="importing" @click="openImport">
+                {{ t('online.import') }}
+              </BaseButton>
+            </div>
           </header>
 
           <div class="space-y-6">
@@ -1896,7 +1935,7 @@ const showWebdavLimits = computed(() => showWebdav.value || library.sources.some
           </div>
         </section>
 
-        <!-- 音频：均衡器 / 音量归一化 / 睡眠定时器 / 系统媒体键 -->
+        <!-- 音频：音量归一化 / 睡眠定时器 / 系统媒体键（均衡器仅走播放页弹窗） -->
         <section
           :id="`settings-section-audio`"
           data-settings-section="audio"
@@ -1915,19 +1954,7 @@ const showWebdavLimits = computed(() => showWebdav.value || library.sources.some
         </section>
 
       <!-- ===== 搜索 ===== -->
-
-        <section :id="`settings-section-search`" data-settings-section="search" class="mt-14 scroll-mt-4">
-          <header data-stagger class="mb-5 flex items-center gap-3.5">
-            <div class="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-violet-50 text-violet-500 dark:bg-violet-500/10 dark:text-violet-300">
-              <Search class="h-5 w-5" />
-            </div>
-            <div class="min-w-0">
-              <h2 class="text-lg font-semibold text-zinc-900 dark:text-zinc-50">{{ t('settings.search') }}</h2>
-              <p class="mt-0.5 text-xs text-zinc-400">{{ t('settings.searchDesc') }}</p>
-            </div>
-          </header>
-          <SearchSettingsPanel />
-        </section>
+      <!-- 搜索设置仅通过搜索框齿轮弹窗（SettingsDialogHost）展示，设置页不再保留该分区 -->
 
       <!-- ===== 歌词 ===== -->
 
@@ -1957,7 +1984,7 @@ const showWebdavLimits = computed(() => showWebdav.value || library.sources.some
             </div>
           </header>
           <div class="space-y-6">
-            <!-- 基础偏好：语言 / 关闭行为 / 听歌统计入口（单行设置合并一卡，列表组风格） -->
+            <!-- 基础偏好：语言 / 关闭行为（听歌统计入口已并入下方「侧栏入口」卡片） -->
             <section>
               <div class="rounded-xl shadow-sm hover-accent-border border border-zinc-200 bg-white p-1.5 text-sm dark:border-zinc-800 dark:bg-zinc-900">
                 <div class="flex flex-wrap items-center justify-between gap-3 rounded-lg px-3 py-2.5 transition-colors hover:bg-zinc-50 dark:hover:bg-zinc-800/60">
@@ -1976,15 +2003,41 @@ const showWebdavLimits = computed(() => showWebdav.value || library.sources.some
                     @update:model-value="setCloseAction"
                   />
                 </div>
-                <div class="mt-0.5 flex items-center justify-between gap-3 rounded-lg px-3 py-2.5 transition-colors hover:bg-zinc-50 dark:hover:bg-zinc-800/60">
+              </div>
+            </section>
+
+            <!-- 侧栏入口：独立开关控制左侧菜单栏的展示项（全部歌曲/我的喜欢始终显示） -->
+            <section>
+              <h3 class="mb-2.5 text-sm font-semibold text-zinc-800 dark:text-zinc-100">{{ t('settings.sidebarEntries') }}</h3>
+              <div class="rounded-xl shadow-sm hover-accent-border border border-zinc-200 bg-white p-1.5 text-sm dark:border-zinc-800 dark:bg-zinc-900">
+                <div
+                  v-for="item in sidebarEntryItems"
+                  :key="item.id"
+                  class="flex items-center justify-between gap-3 rounded-lg px-3 py-2.5 transition-colors hover:bg-zinc-50 dark:hover:bg-zinc-800/60"
+                >
+                  <span class="text-zinc-700 dark:text-zinc-200">{{ item.label }}</span>
+                  <BaseSwitch
+                    :model-value="sidebarEntryVisibility[item.id]"
+                    :data-testid="`sidebar-entry-${item.id}`"
+                    size="sm"
+                    @update:model-value="(v: boolean) => setSidebarEntryVisible(item.id, v)"
+                  />
+                </div>
+                <!-- 听歌统计入口默认关闭（记录仍在后台进行），状态独立存于 lm.statsEnabled，见 useStatsEntry -->
+                <div class="flex items-center justify-between gap-3 rounded-lg px-3 py-2.5 transition-colors hover:bg-zinc-50 dark:hover:bg-zinc-800/60">
                   <div class="min-w-0">
-                    <p class="text-zinc-700 dark:text-zinc-200">{{ t('settings.statsEntry') }}</p>
+                    <p class="text-zinc-700 dark:text-zinc-200">{{ t('nav.stats') }}</p>
                     <p class="mt-0.5 text-xs text-zinc-400">{{ t('settings.statsEntryHint') }}</p>
                   </div>
-                  <BaseSwitch :model-value="statsEnabled"
-                      data-testid="stats-switch" size="sm" @update:model-value="setStatsEntry" />
+                  <BaseSwitch
+                    data-testid="stats-switch"
+                    :model-value="statsEnabled"
+                    size="sm"
+                    @update:model-value="setStatsEntry"
+                  />
                 </div>
               </div>
+              <p class="mt-1.5 text-xs text-zinc-400">{{ t('settings.sidebarEntriesHint') }}</p>
             </section>
 
             <!-- 快捷键：应用内快捷键（可录制）+ 全局快捷键（默认关闭，见 useShortcuts.ts） -->

@@ -323,6 +323,8 @@ export interface NavRoute {
   search?: string
   /** 文件夹视图：当前目录（相对来源根的路径，空 = 根目录） */
   folderPath?: string
+  /** 文件夹视图：当前浏览的音乐源 id（未指定且多个来源时先显示来源列表） */
+  folderSourceId?: number
   /** 设置页目标分区（从别处跳转设置时带上，进入后滚动到对应分区） */
   section?: SettingsSectionId
 }

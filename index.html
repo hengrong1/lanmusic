@@ -20,9 +20,7 @@
         background:
           radial-gradient(620px 460px at 50% 42%, rgba(34, 211, 238, 0.09), transparent 72%),
           #09090b;
-        transition:
-          opacity 0.22s ease,
-          transform 0.22s ease;
+        transition: opacity 0.22s ease;
       }
       html:not(.dark) #splash {
         background:
@@ -31,7 +29,6 @@
       }
       #splash.splash-leave {
         opacity: 0;
-        transform: scale(1.02);
         pointer-events: none;
       }
       #splash * {
@@ -59,7 +56,8 @@
         border-radius: 22px;
         box-shadow: 0 18px 42px -14px rgba(0, 0, 0, 0.7);
         -webkit-user-drag: none;
-        animation: splash-logo 3.2s ease-in-out infinite;
+        /* Windows 缩放屏（125%/150%）下，位图做 transform 动画会被合成器按低分辨率栅格化后放大，
+           表现为整个图标发糊；图标静态呈现（呼吸动效交给光环/涟漪层），并使用 512px 高清图源 */
       }
       html:not(.dark) .splash-logo {
         box-shadow: 0 18px 40px -16px rgba(24, 24, 27, 0.32);
@@ -111,15 +109,6 @@
         to {
           opacity: 1;
           transform: none;
-        }
-      }
-      @keyframes splash-logo {
-        0%,
-        100% {
-          transform: translateY(0) scale(1);
-        }
-        50% {
-          transform: translateY(-3px) scale(1.015);
         }
       }
       @keyframes splash-halo {
@@ -187,12 +176,23 @@
           <span class="splash-halo" aria-hidden="true"></span>
           <span class="splash-ring" aria-hidden="true"></span>
           <span class="splash-ring splash-ring-2" aria-hidden="true"></span>
-          <img class="splash-logo" src="/favicon.png" alt="" draggable="false" />
+          <img class="splash-logo" src="/splash-logo.png" alt="" draggable="false" />
         </div>
         <div class="splash-title">LanMusic</div>
       </div>
     </div>
     <script>
+      // 刷新/重载页面时，旧页面未返回的 Tauri 异步命令完成后再回调会命不中已销毁的回调 id，
+      // WebView2 控制台会打印无害的 `[TAURI] Couldn't find callback id ...` 警告；
+      // 在页面脚本之前拦截并过滤这一条（其余警告照常输出）。
+      ;(function () {
+        var rawWarn = console.warn
+        console.warn = function () {
+          var first = arguments[0]
+          if (typeof first === 'string' && first.indexOf("[TAURI] Couldn't find callback id") === 0) return
+          return rawWarn.apply(console, arguments)
+        }
+      })()
       // 尽早按存储主题上底色，并预置 dark class（与 useTheme 同规则），避免闪一下亮色
       ;(function () {
         try {
