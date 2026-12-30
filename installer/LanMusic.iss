@@ -31,7 +31,7 @@ AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher={#MyAppName}
 ; 卸载面板描述：AppComments 写入 Uninstall 键的 Comments 值，控制面板「程序和功能」
 ; 中选中应用时在底部详情区显示（Win11 新版「设置→应用」不展示该字段，需看程序和功能）
-AppComments=本地优先的桌面音乐播放器：本地 / WebDAV 音乐库、洛雪协议兼容在线音源（搜索 / 播放 / 下载）、逐字歌词与翻译 / 罗马音、歌单、均衡器与音量归一化、听歌统计、桌面歌词、系统媒体集成与应用内更新。
+AppComments=本地优先的桌面音乐播放器：本地 / WebDAV 音乐库、在线音源（搜索 / 播放 / 下载）、逐字歌词与翻译 / 罗马音、歌单、均衡器与音量归一化、听歌统计、桌面歌词、系统媒体集成与应用内更新。
 ; 详情区链接字段：PublisherURL→URLInfoAbout、SupportURL→HelpLink（帮助链接）、
 ; UpdatesURL→URLUpdateInfo，随 Comments 一起在「程序和功能」详情区展示
 AppPublisherURL=https://github.com/hengrong1/lanmusic
