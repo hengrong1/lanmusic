@@ -1,8 +1,9 @@
 [package]
 name = "lanmusic"
 version = "0.6.1"
-description = "A Tauri App"
-authors = ["you"]
+description = "本地优先的桌面音乐播放器：本地 / WebDAV 音乐库 + 洛雪协议兼容的在线音源"
+authors = ["LanMusic contributors"]
+repository = "https://github.com/hengrong1/lanmusic"
 edition = "2021"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
