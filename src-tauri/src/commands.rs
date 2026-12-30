@@ -2284,8 +2284,11 @@ pub async fn download_update_installer(
     size: Option<u64>,
 ) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        crate::updater::download_installer(&app, &url, sha256_url.as_deref(), size)
-            .map(|p| p.to_string_lossy().to_string())
+        let result = crate::updater::download_installer(&app, &url, sha256_url.as_deref(), size);
+        if let Err(ref e) = result {
+            log::warn!("更新安装包下载失败：{e}");
+        }
+        result.map(|p| p.to_string_lossy().to_string())
     })
     .await
     .map_err(|e| format!("下载任务异常退出: {e}"))?

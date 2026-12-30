@@ -136,28 +136,88 @@ fn system_proxy() -> Option<reqwest::Proxy> {
     None
 }
 
-/// 小请求客户端（atom / HEAD / sha256）：无总超时（总超时由各请求自带），带系统代理
-fn http_client() -> Result<reqwest::blocking::Client, String> {
-    let mut builder = reqwest::blocking::Client::builder()
-        .user_agent(USER_AGENT)
-        .connect_timeout(CONNECT_TIMEOUT);
+/// 小请求客户端列表（atom / HEAD / sha256）：无总超时（总超时由各请求自带）。
+/// 配了系统代理时先走代理、再附一个直连客户端兜底——代理软件未启动 /
+/// 节点不通 / TLS 握手失败时自动改走直连，更新不至于整体失败。
+fn blocking_clients() -> Result<Vec<reqwest::blocking::Client>, String> {
+    let mut clients = Vec::with_capacity(2);
     if let Some(p) = system_proxy() {
-        builder = builder.proxy(p);
+        let built = reqwest::blocking::Client::builder()
+            .user_agent(USER_AGENT)
+            .connect_timeout(CONNECT_TIMEOUT)
+            .proxy(p)
+            .build();
+        match built {
+            Ok(c) => clients.push(c),
+            Err(e) => log::warn!("系统代理客户端创建失败，改走直连：{}", request_error(&e)),
+        }
     }
-    builder.build().map_err(|e| e.to_string())
-}
-
-/// 下载客户端（异步）：不设总超时（慢速网络下载可能远超任何固定值），
-/// 只限建连与读空闲，配合 Range 断点续传把「卡死/中断」转成续传而非重下
-fn download_client() -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder()
+    let direct = reqwest::blocking::Client::builder()
         .user_agent(USER_AGENT)
         .connect_timeout(CONNECT_TIMEOUT)
-        .read_timeout(READ_IDLE_TIMEOUT);
+        .build()
+        .map_err(|e| request_error(&e))?;
+    clients.push(direct);
+    Ok(clients)
+}
+
+/// 下载客户端列表（异步）：不设总超时（慢速网络下载可能远超任何固定值），
+/// 只限建连与读空闲，配合 Range 断点续传把「卡死/中断」转成续传而非重下。
+/// 与阻塞客户端一样：系统代理在前，直连兜底（重试时轮换通道）。
+fn download_clients() -> Result<Vec<reqwest::Client>, String> {
+    let mut clients = Vec::with_capacity(2);
     if let Some(p) = system_proxy() {
-        builder = builder.proxy(p);
+        let built = reqwest::Client::builder()
+            .user_agent(USER_AGENT)
+            .connect_timeout(CONNECT_TIMEOUT)
+            .read_timeout(READ_IDLE_TIMEOUT)
+            .proxy(p)
+            .build();
+        match built {
+            Ok(c) => clients.push(c),
+            Err(e) => log::warn!(
+                "系统代理下载客户端创建失败，改走直连：{}",
+                request_error(&e)
+            ),
+        }
     }
-    builder.build().map_err(|e| e.to_string())
+    let direct = reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_IDLE_TIMEOUT)
+        .build()
+        .map_err(|e| request_error(&e))?;
+    clients.push(direct);
+    Ok(clients)
+}
+
+/// reqwest 的 Display 只有「error sending request for url (…)」，
+/// 真正原因（代理连不上 / TLS 握手失败 / 超时等）藏在 source 链里，逐层拼出来便于诊断与提示。
+fn request_error(e: &reqwest::Error) -> String {
+    let mut out = e.to_string();
+    let mut cur = std::error::Error::source(e);
+    let mut depth = 0;
+    while let Some(src) = cur {
+        let msg = src.to_string();
+        if !msg.is_empty() && !out.contains(&msg) {
+            out.push_str(": ");
+            out.push_str(&msg);
+        }
+        depth += 1;
+        if depth >= 4 {
+            break;
+        }
+        cur = std::error::Error::source(src);
+    }
+    out
+}
+
+fn client_label(index: usize, has_proxy: bool) -> &'static str {
+    if has_proxy && index == 0 {
+        "系统代理"
+    } else {
+        "直连"
+    }
 }
 
 /// 语义化版本比较（三段数字，非数字段/缺段按 0 补齐：0.4 == 0.4.0）。
@@ -536,7 +596,7 @@ fn asset_urls(version: &str, tag: &str) -> (String, String, String) {
 /// 「下载完成后再检查更新 / 重启后再检查」据此直接进「待安装」态，不要求重下；
 /// 无校验资产或校验不符返回 None（调用方按需重新下载）。
 fn cached_installer(
-    client: &reqwest::blocking::Client,
+    clients: &[reqwest::blocking::Client],
     asset_name: &str,
     sha_url: &str,
 ) -> Option<PathBuf> {
@@ -545,42 +605,92 @@ fn cached_installer(
         return None;
     }
     let existing = sha256_file(&dest).ok()?;
-    if fetch_sha256(client, sha_url).ok()? == existing {
-        Some(dest)
-    } else {
-        log::info!(
-            "临时目录已有同名安装包但校验不符，视为无效：{}",
-            dest.display()
-        );
-        None
+    match fetch_sha256(clients, sha_url) {
+        Ok(expected) if expected == existing => Some(dest),
+        Ok(_) => {
+            log::info!(
+                "临时目录已有同名安装包但校验不符，视为无效：{}",
+                dest.display()
+            );
+            None
+        }
+        Err(e) => {
+            log::warn!(
+                "临时目录已有同名安装包，但校验文件下载失败（{e}）：{}",
+                dest.display()
+            );
+            None
+        }
     }
 }
 
 /// HEAD 探测资产可下载性并顺带取大小：Release 未附带该资产时返回 None；
 /// 资产存在时返回 Content-Length（ATOM feed 不含资产大小，进度条的总量靠它补齐——
 /// 已知总量时前端点击下载直接从 0% 起跳，不会先闪不定进度）
-fn asset_exists(client: &reqwest::blocking::Client, url: &str) -> Option<u64> {
-    let resp = client.head(url).timeout(SMALL_REQ_TIMEOUT).send().ok()?;
-    if !resp.status().is_success() {
-        return None;
+fn asset_exists(clients: &[reqwest::blocking::Client], url: &str) -> Option<u64> {
+    for (idx, client) in clients.iter().enumerate() {
+        match client.head(url).timeout(SMALL_REQ_TIMEOUT).send() {
+            Ok(resp) if resp.status().is_success() => {
+                return Some(resp.content_length().unwrap_or(0));
+            }
+            Ok(resp) => {
+                log::warn!("HEAD 探测资产返回 HTTP {}：{url}", resp.status());
+            }
+            Err(e) => {
+                log::warn!(
+                    "HEAD 探测资产失败（{}）：{}",
+                    client_label(idx, clients.len() > 1),
+                    request_error(&e)
+                );
+            }
+        }
     }
-    Some(resp.content_length().unwrap_or(0))
+    None
+}
+
+/// 小请求文本拉取：系统代理失败自动改走直连，整轮失败后再退避重试。
+fn fetch_small_text(
+    clients: &[reqwest::blocking::Client],
+    url: &str,
+    accept: Option<&str>,
+) -> Result<String, String> {
+    const SMALL_RETRIES: usize = 2;
+    let mut last_err = String::new();
+    for attempt in 1..=SMALL_RETRIES {
+        if attempt > 1 {
+            retry_wait(attempt - 1);
+        }
+        for (idx, client) in clients.iter().enumerate() {
+            let mut req = client.get(url).timeout(SMALL_REQ_TIMEOUT);
+            if let Some(a) = accept {
+                req = req.header("Accept", a);
+            }
+            match req
+                .send()
+                .and_then(|r| r.error_for_status())
+                .and_then(|r| r.text())
+            {
+                Ok(text) => return Ok(text),
+                Err(e) => {
+                    let msg = request_error(&e);
+                    log::warn!(
+                        "更新请求失败（{}，第 {attempt} 次）：{msg}",
+                        client_label(idx, clients.len() > 1)
+                    );
+                    last_err = msg;
+                }
+            }
+        }
+    }
+    Err(last_err)
 }
 
 /// 查询最新 Release 并与当前版本比较（走 `releases.atom`，**免 API 限流**）。
 /// 远端更高才返回 Some；网络失败返回 Err（由调用方决定提示方式）。
 pub fn latest_release(current_version: &str) -> Result<Option<ReleaseInfo>, String> {
-    let client = http_client()?;
-    let xml = client
-        .get(RELEASES_ATOM)
-        .timeout(SMALL_REQ_TIMEOUT)
-        .header("Accept", "application/atom+xml")
-        .send()
-        .map_err(|e| e.to_string())?
-        .error_for_status()
-        .map_err(|e| e.to_string())?
-        .text()
-        .map_err(|e| e.to_string())?;
+    let clients = blocking_clients()?;
+    let xml = fetch_small_text(&clients, RELEASES_ATOM, Some("application/atom+xml"))
+        .map_err(|e| format!("请求 Release feed 失败：{e}"))?;
 
     let entries = parse_atom_entries(&xml)?;
     // feed 按时间倒序：逐个尝试，取第一个「版本更高且资产可下载」的 Release。
@@ -604,7 +714,7 @@ pub fn latest_release(current_version: &str) -> Result<Option<ReleaseInfo>, Stri
         // feed 不含资产列表：拼完地址后 HEAD 探测可下载性。
         // HEAD 404（草稿 / 资产未挂到该 tag / 偶发网络错）一律视为「此条不可用」，
         // 跳过后看更早的正式版——宁可不提示，也不给死链；日志有留痕，重查即可。
-        let asset_size = asset_exists(&client, &exe_url);
+        let asset_size = asset_exists(&clients, &exe_url);
         let Some(asset_size) = asset_size else {
             log::info!("Release v{version}（tag {tag}）未找到可下载安装包资产：{exe_url}（草稿或发布未完成，跳过后看更早的正式版）");
             continue;
@@ -612,7 +722,7 @@ pub fn latest_release(current_version: &str) -> Result<Option<ReleaseInfo>, Stri
         // 临时目录已有一致安装包 → 直接进「待安装」：下载完成后再检查更新 /
         // 重启应用后再检查，都不要求重新下载
         let installer_path =
-            cached_installer(&client, &name, &sha_url).map(|p| p.to_string_lossy().to_string());
+            cached_installer(&clients, &name, &sha_url).map(|p| p.to_string_lossy().to_string());
         // link 缺失时按 tag 约定补出页面地址（「前往下载页」按钮依赖它，不能是空串）
         let html_url = if link.is_empty() {
             format!("{REPO_URL}/releases/tag/{tag}")
@@ -644,16 +754,9 @@ fn parse_sha256_text(text: &str) -> Result<String, String> {
         .ok_or_else(|| "校验文件格式无法识别（未找到 64 位十六进制摘要）".to_string())
 }
 
-fn fetch_sha256(client: &reqwest::blocking::Client, url: &str) -> Result<String, String> {
-    let text = client
-        .get(url)
-        .timeout(SMALL_REQ_TIMEOUT)
-        .send()
-        .map_err(|e| format!("校验文件下载失败：{e}"))?
-        .error_for_status()
-        .map_err(|e| format!("校验文件下载失败：{e}"))?
-        .text()
-        .map_err(|e| e.to_string())?;
+fn fetch_sha256(clients: &[reqwest::blocking::Client], url: &str) -> Result<String, String> {
+    let text =
+        fetch_small_text(clients, url, None).map_err(|e| format!("校验文件下载失败：{e}"))?;
     parse_sha256_text(&text)
 }
 
@@ -712,37 +815,67 @@ impl ProgressEmit {
     }
 }
 
-/// 重试间隔（线性退避）。阻塞 sleep 会短暂占用一个 runtime 工作线程——
-/// 分片重试是低频路径，多线程 runtime 下可接受（避免为此引入 tokio 直接依赖）
+/// 重试间隔（指数退避 1s / 2s / 4s）。阻塞 sleep 会短暂占用一个 runtime 工作线程——
+/// 重试是低频路径，多线程 runtime 下可接受（避免为此引入 tokio 直接依赖）；
+/// 原先 300ms 起步对代理/网络抖动太短，基本等于立刻重试同一故障。
 fn retry_wait(attempt: usize) {
-    std::thread::sleep(std::time::Duration::from_millis(300 * attempt as u64));
+    let secs = 1u64 << (attempt.saturating_sub(1)).min(3);
+    std::thread::sleep(std::time::Duration::from_secs(secs));
 }
 
-/// 探测服务器是否支持 Range 断点续传，并顺带取文件总大小（Content-Range 的 total）
-async fn probe_range(client: &reqwest::Client, url: &str) -> (bool, Option<u64>) {
-    match client
-        .get(url)
-        .header("Range", "bytes=0-0")
-        .timeout(SMALL_REQ_TIMEOUT)
-        .send()
-        .await
-    {
-        Ok(resp) if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT => {
-            let total = resp
-                .headers()
-                .get(reqwest::header::CONTENT_RANGE)
-                .and_then(|v| v.to_str().ok())
-                .and_then(content_range_total);
-            (true, total)
+struct ProbeOutcome {
+    /// 探测成功的通道下标（后续重试从此通道开始，失败再轮换）
+    client_idx: usize,
+    range_ok: bool,
+    total: Option<u64>,
+}
+
+/// 探测服务器是否支持 Range 断点续传，并顺带取文件总大小（Content-Range 的 total）。
+/// 系统代理通道探测失败（连接/TLS 错误）时自动换直连通道再试。
+async fn probe_range(clients: &[reqwest::Client], url: &str) -> ProbeOutcome {
+    let has_proxy = clients.len() > 1;
+    for (idx, client) in clients.iter().enumerate() {
+        match client
+            .get(url)
+            .header("Range", "bytes=0-0")
+            .timeout(SMALL_REQ_TIMEOUT)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT => {
+                let total = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(content_range_total);
+                return ProbeOutcome {
+                    client_idx: idx,
+                    range_ok: true,
+                    total,
+                };
+            }
+            Ok(resp) => {
+                log::info!("服务器不支持 Range（HTTP {}），走单流下载", resp.status());
+                return ProbeOutcome {
+                    client_idx: idx,
+                    range_ok: false,
+                    total: None,
+                };
+            }
+            Err(e) => {
+                log::warn!(
+                    "Range 探测失败（{}）：{}",
+                    client_label(idx, has_proxy),
+                    request_error(&e)
+                );
+            }
         }
-        Ok(resp) => {
-            log::info!("服务器不支持 Range（HTTP {}），走单流下载", resp.status());
-            (false, None)
-        }
-        Err(e) => {
-            log::warn!("Range 探测失败（退化为单流下载）：{e}");
-            (false, None)
-        }
+    }
+    log::warn!("Range 探测全部通道失败，退化为单流下载");
+    ProbeOutcome {
+        client_idx: 0,
+        range_ok: false,
+        total: None,
     }
 }
 
@@ -751,7 +884,8 @@ async fn probe_range(client: &reqwest::Client, url: &str) -> (bool, Option<u64>)
 /// 除非服务器无视 Range 回 200，此时该分片清零重收（进度同步回退，
 /// 前端有单调钳制兜底，进度条不往回走）。
 async fn download_segment(
-    client: &reqwest::Client,
+    clients: &[reqwest::Client],
+    base_idx: usize,
     url: &str,
     start: u64,
     end: u64,
@@ -760,12 +894,16 @@ async fn download_segment(
     emit: &Arc<ProgressEmit>,
 ) -> Result<(), String> {
     let expected = (end - start + 1) as usize;
+    let has_proxy = clients.len() > 1;
+    let mut last_err = String::from("未知错误");
     for attempt in 1..=SEGMENT_RETRIES {
         if attempt > 1 {
             retry_wait(attempt - 1);
         }
         let got = buf.len() as u64;
         let range = format!("bytes={}-{}", start + got, end);
+        let idx = (base_idx + attempt - 1) % clients.len();
+        let client = &clients[idx];
         let send = client.get(url).header("Range", &range).send().await;
         // 服务器必须回 206（Partial Content）；200 意味着 Range 被无视，
         // 读下去会是整段内容而非剩余段，只能清零重收
@@ -778,12 +916,14 @@ async fn download_segment(
             }
             let reason = match &send {
                 Ok(r) => format!("HTTP {}", r.status()),
-                Err(e) => e.to_string(),
+                Err(e) => format!("{}：{}", client_label(idx, has_proxy), request_error(e)),
             };
             log::warn!("分片 {range} 未按续传返回（{reason}，第 {attempt} 次）");
+            last_err = reason;
             continue;
         }
         let mut resp = send.unwrap();
+        let mut read_err = false;
         loop {
             match resp.chunk().await {
                 Ok(Some(chunk)) => {
@@ -794,7 +934,9 @@ async fn download_segment(
                 Ok(None) => break,
                 Err(e) => {
                     // 读空闲超时 / 连接被重置：保留已收字节，续传重试
-                    log::warn!("分片 {range} 读取中断（第 {attempt} 次）：{e}");
+                    last_err = request_error(&e);
+                    log::warn!("分片 {range} 读取中断（第 {attempt} 次）：{last_err}");
+                    read_err = true;
                     break;
                 }
             }
@@ -803,10 +945,17 @@ async fn download_segment(
             buf.truncate(expected);
             return Ok(());
         }
+        if !read_err {
+            last_err = format!(
+                "连接提前关闭（已收 {} / 期望 {} 字节）",
+                buf.len(),
+                expected
+            );
+        }
         // 连接提前关闭或中途出错 → 循环顶部退避后续传
     }
     Err(format!(
-        "分片 {}-{} 下载失败（已重试 {SEGMENT_RETRIES} 次，已收 {} 字节）",
+        "分片 {}-{} 下载失败（已重试 {SEGMENT_RETRIES} 次，已收 {} 字节）：{last_err}",
         start + buf.len() as u64,
         end,
         buf.len()
@@ -816,7 +965,8 @@ async fn download_segment(
 /// 分片并发下载：均切 {SEGMENT_CONNECTIONS} 片，各自带续传重试；
 /// 全部完成后按偏移组装到 dest。返回总字节数（= total）。
 async fn download_segmented(
-    client: &reqwest::Client,
+    clients: &Arc<Vec<reqwest::Client>>,
+    base_idx: usize,
     url: &str,
     total: u64,
     dest: &Path,
@@ -838,13 +988,23 @@ async fn download_segmented(
 
     let mut handles = Vec::with_capacity(SEGMENT_CONNECTIONS);
     for (s, e) in ranges {
-        let client = client.clone();
+        let clients = Arc::clone(clients);
         let url = url.to_string();
         let progress = Arc::clone(progress);
         let emit = Arc::clone(emit);
         handles.push(tauri::async_runtime::spawn(async move {
             let mut buf = Vec::with_capacity((e - s + 1) as usize);
-            download_segment(&client, &url, s, e, &mut buf, &progress, &emit).await?;
+            download_segment(
+                clients.as_slice(),
+                base_idx,
+                &url,
+                s,
+                e,
+                &mut buf,
+                &progress,
+                &emit,
+            )
+            .await?;
             Ok::<_, String>((s, buf))
         }));
     }
@@ -872,24 +1032,34 @@ async fn download_segmented(
 /// 单流下载兜底（无 Range 支持或文件太小）：整段下载，失败从头重试。
 /// 服务器不回 content-length 时以「读到流末尾」为完成标志（完整性由 SHA-256 终审）。
 async fn download_single_stream(
-    client: &reqwest::Client,
+    clients: &[reqwest::Client],
+    base_idx: usize,
     url: &str,
     dest: &Path,
     progress: &Arc<AtomicU64>,
     emit: &Arc<ProgressEmit>,
 ) -> Result<u64, String> {
+    let has_proxy = clients.len() > 1;
+    let mut last_err = String::from("未知错误");
     for attempt in 1..=SINGLE_RETRIES {
         if attempt > 1 {
             retry_wait(attempt - 1);
         }
         progress.store(0, Ordering::Relaxed); // 无续传能力，只能整段重来
+        let idx = (base_idx + attempt - 1) % clients.len();
+        let client = &clients[idx];
         let mut resp = match client.get(url).send().await {
             Ok(r) => match r.error_for_status() {
                 Ok(r) => r,
-                Err(e) => return Err(format!("下载失败：HTTP {e}")),
+                Err(e) => {
+                    last_err = format!("{}：{}", client_label(idx, has_proxy), request_error(&e));
+                    log::warn!("下载请求失败（第 {attempt} 次）：{last_err}");
+                    continue;
+                }
             },
             Err(e) => {
-                log::warn!("下载请求失败（第 {attempt} 次）：{e}");
+                last_err = format!("{}：{}", client_label(idx, has_proxy), request_error(&e));
+                log::warn!("下载请求失败（第 {attempt} 次）：{last_err}");
                 continue;
             }
         };
@@ -903,6 +1073,7 @@ async fn download_single_stream(
         }
         let mut file = std::fs::File::create(dest).map_err(|e| format!("无法创建下载文件：{e}"))?;
         let mut downloaded = 0u64;
+        let mut read_err = false;
         loop {
             match resp.chunk().await {
                 Ok(Some(chunk)) => {
@@ -914,8 +1085,10 @@ async fn download_single_stream(
                 }
                 Ok(None) => break,
                 Err(e) => {
-                    log::warn!("下载读取中断（第 {attempt} 次）：{e}");
+                    last_err = request_error(&e);
+                    log::warn!("下载读取中断（第 {attempt} 次）：{last_err}");
                     downloaded = 0;
+                    read_err = true;
                     break;
                 }
             }
@@ -928,8 +1101,16 @@ async fn download_single_stream(
             file.flush().map_err(|e| format!("写入失败：{e}"))?;
             return Ok(downloaded);
         }
+        if !read_err {
+            last_err = match expected {
+                Some(len) => format!("下载不完整（收到 {downloaded} / 期望 {len} 字节）"),
+                None => "下载内容为空".to_string(),
+            };
+        }
     }
-    Err("下载失败（已重试 3 次）".into())
+    Err(format!(
+        "下载失败（已重试 {SINGLE_RETRIES} 次）：{last_err}"
+    ))
 }
 
 /// 流式计算文件 SHA-256（分片下载组装完的整包文件）
@@ -974,24 +1155,40 @@ pub fn download_installer(
     // 复用已下载的安装包：文件名按版本固定（temp 里同版本永远只有一个文件），
     // 已存在且 SHA-256 与校验资产一致时直接跳过整包下载——
     // 「下载完成后重新检查更新再点下载」不再浪费流量；无校验资产或校验不符则重新下载覆盖。
+    // 校验文件本身拉取失败时不重下（包可能已完整）：直接报错，网络恢复后重试即可复用。
     if let Some(sha_url) = sha256_url {
-        if let Ok(client) = http_client() {
-            if cached_installer(&client, &file_name, sha_url).is_some() {
-                log::info!("临时目录已有校验一致的安装包，跳过下载：{}", dest.display());
-                return Ok(dest);
+        if dest.is_file() {
+            let existing = sha256_file(&dest)?;
+            let clients = blocking_clients()?;
+            match fetch_sha256(&clients, sha_url) {
+                Ok(expected) if expected == existing => {
+                    log::info!("临时目录已有校验一致的安装包，跳过下载：{}", dest.display());
+                    return Ok(dest);
+                }
+                Ok(_) => {
+                    log::info!(
+                        "临时目录已有同名安装包但校验不符，重新下载覆盖：{}",
+                        dest.display()
+                    );
+                }
+                Err(e) => {
+                    log::warn!("临时目录已有同名安装包，但校验文件下载失败：{e}");
+                    return Err(format!("无法校验已下载的安装包：{e}"));
+                }
             }
-            log::info!("临时目录已有同名安装包但校验不符，重新下载覆盖");
         }
     }
 
-    let client = download_client()?;
+    let clients = Arc::new(download_clients()?);
     let started = std::time::Instant::now();
     log::info!("开始下载更新包 {file_name}");
 
     // 下载体不设总超时，卡死由读空闲超时兜底；block_on 挂在 spawn_blocking
     // 线程上（见 commands.rs），不占 UI 线程
     let downloaded = tauri::async_runtime::block_on(async {
-        let (range_ok, probed_total) = probe_range(&client, url).await;
+        let probe = probe_range(clients.as_slice(), url).await;
+        let base_idx = probe.client_idx;
+        let (range_ok, probed_total) = (probe.range_ok, probe.total);
         let total = probed_total.or(size_hint).unwrap_or(0);
         let progress = Arc::new(AtomicU64::new(0));
         let emit = Arc::new(ProgressEmit {
@@ -1002,12 +1199,13 @@ pub fn download_installer(
 
         let bytes = if range_ok && total >= SEGMENT_MIN_TOTAL && total <= SEGMENT_MAX_TOTAL {
             log::info!("服务器支持断点续传，分 {SEGMENT_CONNECTIONS} 片并发下载（{total} 字节）");
-            download_segmented(&client, url, total, &dest, &progress, &emit).await?
+            download_segmented(&clients, base_idx, url, total, &dest, &progress, &emit).await?
         } else {
             if range_ok && total > SEGMENT_MAX_TOTAL {
                 log::warn!("文件 {total} 字节超出分片上限，走单流下载");
             }
-            download_single_stream(&client, url, &dest, &progress, &emit).await?
+            download_single_stream(clients.as_slice(), base_idx, url, &dest, &progress, &emit)
+                .await?
         };
         // 收尾事件把总量补齐（部分服务端不返回 content-length）
         emit.emit_final(bytes);
@@ -1017,8 +1215,8 @@ pub fn download_installer(
     let actual = sha256_file(&dest)?;
 
     if let Some(sha_url) = sha256_url {
-        let client = http_client()?;
-        let expected = fetch_sha256(&client, sha_url)?;
+        let clients = blocking_clients()?;
+        let expected = fetch_sha256(&clients, sha_url)?;
         if expected != actual {
             let _ = std::fs::remove_file(&dest);
             log::error!("更新包校验失败（期望 {expected}，实际 {actual}），已删除下载文件");
