@@ -91,10 +91,11 @@ const {
   downloadingKeys: downloading,
 } = storeToRefs(online)
 
-/** 平台选择：store 存 string[]，视图按 Set 消费；未选择过时用默认平台（mg 搜索被风控禁用） */
+/** 平台选择：store 存 string[] | null，视图按 Set 消费；null = 未选择过，用默认平台
+ *  （mg 搜索被风控禁用）；[] = 用户明确取消全部勾选，不能回落为默认全选 */
 const selected = computed<Set<string>>({
   get() {
-    if (online.searchPlatforms.length) return new Set(online.searchPlatforms)
+    if (online.searchPlatforms !== null) return new Set(online.searchPlatforms)
     return new Set(PLATFORMS.filter((p) => !p.searchDisabled).map((p) => p.key))
   },
   set(v) {
@@ -234,9 +235,9 @@ async function downloadRow(r: ResultRow, q: string) {
   if (downloading.value.has(key)) return
   try {
     downloading.value.add(key)
-    // 预先解析（复用队列里已解析过的缓存），失败尽早提示；歌词并行取
+    // 预先解析（下载对直链时效敏感：强制取新直链，不吃可能已过期的 8 分钟缓存），失败尽早提示；歌词并行取
     const [{ url }, lyricBundle] = await Promise.all([
-      online.resolveMusicUrl(r.platform, r.musicInfo, q),
+      online.resolveMusicUrl(r.platform, r.musicInfo, q, true),
       fetchLyricForDownload(r),
     ])
     // 内置歌词只写行级（kg 逐字格式降级）；外置 .lrc 保留逐字 + 罗马音/译文副行

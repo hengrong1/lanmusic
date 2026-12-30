@@ -37,6 +37,17 @@ pub fn cleanup_cache<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
+/// 解码/获取转码缓存并返回 WAV 路径；失败返回 Err，调用方决定降级策略
+/// （本地/WebDAV 走 serve_transcoded 降级原始流；在线代理据此记录失败冷却）。
+pub fn try_transcode<R: Runtime>(
+    app: &AppHandle<R>,
+    track_id: i64,
+    fingerprint: &str,
+    source_bytes: &[u8],
+) -> Result<PathBuf, String> {
+    ensure_wav(app, track_id, fingerprint, source_bytes)
+}
+
 /// 确保转码缓存存在并返回 WAV 文件路径，然后按文件 + Range 供流。
 /// 失败时降级为原始字节流（与修复前行为一致）。
 pub fn serve_transcoded<R: Runtime>(
@@ -46,7 +57,7 @@ pub fn serve_transcoded<R: Runtime>(
     source_bytes: &[u8],
     range: Option<&str>,
 ) -> tauri::http::Response<Vec<u8>> {
-    let wav = match ensure_wav(app, track_id, fingerprint, source_bytes) {
+    let wav = match try_transcode(app, track_id, fingerprint, source_bytes) {
         Ok(p) => p,
         Err(_) => return crate::scheme::serve_raw(source_bytes, range),
     };
@@ -123,13 +134,6 @@ fn ensure_wav<R: Runtime>(
             Err(e)
         }
     }
-}
-
-/// 同一缓存键串行解码锁：供在线代理在「全量下载 + 转码」外围持锁，
-/// 防首个请求解码期间多个并发 Range 重复全量下载同一首歌。
-pub fn encode_lock() -> &'static std::sync::Mutex<()> {
-    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-    LOCK.get_or_init(|| std::sync::Mutex::new(()))
 }
 
 /// symphonia 要求的内存源：Cursor 不直接实现 MediaSource，包一层

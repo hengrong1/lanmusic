@@ -1168,8 +1168,14 @@ define_class!(
                 let st = snapshot();
                 view.set_text(&display_text(&st));
                 item.setView(&view);
-                // 若旧视图已存在，由 AppKit 视图层级持有其生命周期；这里仅切换重绘指针
-                let _old = TOUCH_VIEW.swap(Retained::into_raw(view) as usize, Ordering::Relaxed);
+                // 切换重绘指针；旧视图的生命周期由 AppKit 视图层级持有，
+                // 这里释放我们先前 into_raw 保留的那一份引用（避免每次重建泄漏）
+                let old = TOUCH_VIEW.swap(Retained::into_raw(view) as usize, Ordering::Relaxed);
+                if old != 0 {
+                    unsafe {
+                        drop(Retained::from_raw(old as *mut LyricView));
+                    }
+                }
                 log::info!("Touch Bar 已创建歌词项（宽 {TOUCH_BAR_WIDTH}pt）");
                 Some(item.into_super())
             } else {

@@ -61,28 +61,31 @@ export const useOnlineSourcesStore = defineStore('onlineSources', () => {
 
   // ---- 在线搜索状态（跨视图保留：视图切换销毁重建组件，本地状态会被清空）----
   const searchKeyword = ref('')
-  /** 搜索平台标签的勾选状态（本机持久化，重启后保留；空数组 = 未选择过，视图按默认平台渲染） */
+  /** 搜索平台标签的勾选状态（本机持久化，重启后保留）。
+   *  null = 未选择过（视图按默认平台渲染）；[] = 明确全不选（不能与「未初始化」混用，
+   *  否则取消最后一个平台会被 getter 当成未选择过而立刻跳回全选）。 */
   const SEARCH_PLATFORMS_STORAGE_KEY = 'lm.onlineSearchPlatforms'
-  function loadSearchPlatforms(): string[] {
+  function loadSearchPlatforms(): string[] | null {
     try {
-      if (typeof localStorage === 'undefined') return []
+      if (typeof localStorage === 'undefined') return null
       const raw = localStorage.getItem(SEARCH_PLATFORMS_STORAGE_KEY)
-      if (!raw) return []
+      if (raw === null) return null
       const parsed: unknown = JSON.parse(raw)
-      if (!Array.isArray(parsed)) return []
+      if (!Array.isArray(parsed)) return null
       return parsed.filter(
         (v): v is string => typeof v === 'string' && (ALL_SOURCES as readonly string[]).includes(v),
       )
     } catch {
-      return []
+      return null
     }
   }
-  const searchPlatforms = ref<string[]>(loadSearchPlatforms())
+  const searchPlatforms = ref<string[] | null>(loadSearchPlatforms())
   watch(
     searchPlatforms,
     (v) => {
       try {
-        localStorage.setItem(SEARCH_PLATFORMS_STORAGE_KEY, JSON.stringify(v))
+        if (v === null) localStorage.removeItem(SEARCH_PLATFORMS_STORAGE_KEY)
+        else localStorage.setItem(SEARCH_PLATFORMS_STORAGE_KEY, JSON.stringify(v))
       } catch {
         /* 存储不可用时仅本次会话生效 */
       }
@@ -129,7 +132,22 @@ export const useOnlineSourcesStore = defineStore('onlineSources', () => {
         }),
       )
       if (my !== searchSeq) return { count: rows.length, allFailed: false } // 过期搜索：不改状态、不弹全失败提示
-      pruneCoverTokens(new Set(rows.map((r) => r.albumPic).filter((u): u is string => !!u)))
+      const keepUrls = new Set(rows.map((r) => r.albumPic).filter((u): u is string => !!u))
+      // 队列与当前曲目可能仍引用旧搜索结果的封面 token：一并保留，
+      // 否则新搜索会释放它们正在使用的代理目标（播放条/播放页封面 404）
+      try {
+        const { usePlayerStore } = await import('@/stores/player')
+        const player = usePlayerStore()
+        const keepTrack = (t: unknown) => {
+          const pic = t && typeof t === 'object' ? (t as { albumPic?: unknown }).albumPic : undefined
+          if (typeof pic === 'string' && pic) keepUrls.add(pic)
+        }
+        keepTrack(player.current)
+        for (const t of player.queue) keepTrack(t)
+      } catch {
+        /* 玩家 store 不可用时只保留新结果封面 */
+      }
+      pruneCoverTokens(keepUrls)
       searchResults.value = rows
       searchErrors.value = outcome.errors
       return { count: rows.length, allFailed: !rows.length && outcome.errors.length > 0 }
@@ -417,8 +435,11 @@ export const useOnlineSourcesStore = defineStore('onlineSources', () => {
     await startWorker()
   }
 
+  /** 全局事件监听与初始偏好只绑定一次（未导入脚本时每次进视图都会重复注册监听） */
+  let initialized = false
   async function init() {
-    if (scripts.value.length || worker) return
+    if (initialized) return
+    initialized = true
     // 转码事件：无损（FLAC/Ogg）在线流首次播放时 Rust 侧下载+转码需数秒，
     // toast 提示「转码中」避免用户以为卡死（keyed toast 原地更新）
     void listen('online:transcode', (e) => {
@@ -513,15 +534,21 @@ export const useOnlineSourcesStore = defineStore('onlineSources', () => {
 
   /** 解析播放直链（按平台路由到可用脚本；缓存 8 分钟；同 key 请求复用中的 Promise）。
    *  返回的 key 即曲目身份（脚本|平台|歌id|音质）：既是 URL 缓存键，也作为
-   *  macOS 转码 WAV 缓存的身份键传给 onlineProxyRegister（见 trackSrc） */
-  async function resolveMusicUrl(platform: string, musicInfo: Record<string, unknown>, preferredQuality = '320k'): Promise<{ url: string; quality: string; key: string }> {
+   *  macOS 转码 WAV 缓存的身份键传给 onlineProxyRegister（见 trackSrc）。
+   *  forceRefresh=true 跳过缓存直读（仍复用进行中的同 key 请求），用于下载等对直链时效敏感的场景。 */
+  async function resolveMusicUrl(
+    platform: string,
+    musicInfo: Record<string, unknown>,
+    preferredQuality = 'any',
+    forceRefresh = false,
+  ): Promise<{ url: string; quality: string; key: string }> {
     const picked = pickScript(platform)
     if (!picked) throw new Error(tr('online.noScriptForPlatform', { platform }))
     const quality = pickQuality(preferredQuality, picked.qualitys)
     const songmid = String((musicInfo as { songmid?: unknown }).songmid ?? '')
     const key = `${picked.scriptId}|${platform}|${songmid}|${quality}`
     const cached = urlCache.get(key)
-    if (cached && cached.expires > Date.now()) return { url: cached.url, quality, key }
+    if (!forceRefresh && cached && cached.expires > Date.now()) return { url: cached.url, quality, key }
     const existing = pendingByUrl.get(key)
     if (existing) return { url: await existing, quality, key }
     const promise = requestViaWorker(picked.scriptId, platform, 'musicUrl', { type: quality, musicInfo })
@@ -571,7 +598,7 @@ export const useOnlineSourcesStore = defineStore('onlineSources', () => {
     t: OnlineTrack,
     preferredQuality?: string,
   ): Promise<{ src: string; url: string; quality: string; token: string }> {
-    const { url, quality, key } = await resolveMusicUrl(t.platform, t.musicInfo, preferredQuality ?? '320k')
+    const { url, quality, key } = await resolveMusicUrl(t.platform, t.musicInfo, preferredQuality ?? 'any')
     // cacheKey=曲目身份：macOS 转码 WAV 缓存按它命中，同一首歌重复播放
     // （token 每次都换新、直链签名也可能变）不再重新下载转码
     const token = await api.onlineProxyRegister(url, [], key)

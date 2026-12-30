@@ -459,10 +459,108 @@ pub(crate) fn proxy_response(
     proxy_response_with_headers(url, client_range, &headers)
 }
 
+/// macOS：在线 FLAC/Ogg 流转码时的按曲目身份锁 + 失败冷却。
+/// - 锁按缓存键区分（不同曲目互不阻塞），只在「同曲目首次下载转码」期间持有；
+/// - 失败冷却：全量下载/解码失败后 60s 内不再重试（否则 WebView 并发返回的多个
+///   Range 请求会在前一次失败后依次再等满超时，并阻塞该曲目其它请求）；
+/// - 条目惰性清理（锁按强引用数回收、失败表按过期时间回收），长会话不会无限增长。
+#[cfg(target_os = "macos")]
+mod remote_transcode {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    const FAIL_COOLDOWN: Duration = Duration::from_secs(60);
+    const MAX_ENTRIES: usize = 256;
+
+    fn locks() -> &'static Mutex<HashMap<String, Arc<Mutex<()>>>> {
+        static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+        LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn failures() -> &'static Mutex<HashMap<String, Instant>> {
+        static FAILURES: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+        FAILURES.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(super) fn key_lock(key: &str) -> Arc<Mutex<()>> {
+        let mut map = match locks().lock() {
+            Ok(m) => m,
+            Err(p) => p.into_inner(),
+        };
+        if map.len() >= MAX_ENTRIES && !map.contains_key(key) {
+            map.retain(|_, arc| Arc::strong_count(arc) > 1);
+        }
+        map.entry(key.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    pub(super) fn in_cooldown(key: &str) -> bool {
+        let mut map = match failures().lock() {
+            Ok(m) => m,
+            Err(p) => p.into_inner(),
+        };
+        let now = Instant::now();
+        map.retain(|_, t| now.duration_since(*t) < FAIL_COOLDOWN);
+        map.contains_key(key)
+    }
+
+    pub(super) fn mark_failed(key: &str) {
+        let mut map = match failures().lock() {
+            Ok(m) => m,
+            Err(p) => p.into_inner(),
+        };
+        let now = Instant::now();
+        map.retain(|_, t| now.duration_since(*t) < FAIL_COOLDOWN);
+        if map.len() >= MAX_ENTRIES && !map.contains_key(key) {
+            if let Some(oldest) = map.iter().min_by_key(|(_, t)| **t).map(|(k, _)| k.clone()) {
+                map.remove(&oldest);
+            }
+        }
+        map.insert(key.to_string(), now);
+    }
+
+    pub(super) fn clear_failed(key: &str) {
+        if let Ok(mut map) = failures().lock() {
+            map.remove(key);
+        }
+    }
+}
+
+/// 缓存命中时直接按文件 + Range 供流（WAV 由 transcode 原子发布，读到即完整）
+#[cfg(target_os = "macos")]
+fn serve_cached_wav<R: Runtime>(
+    app: &AppHandle<R>,
+    key: i64,
+    fingerprint: &str,
+    range: Option<&str>,
+) -> Option<Response<Vec<u8>>> {
+    let wav = crate::transcode::cached_wav_path(app, key, fingerprint)?;
+    let file = std::fs::File::open(&wav).ok()?;
+    let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+    Some(serve_file_response(file, "audio/wav", size, range))
+}
+
+/// 解码并发布转码缓存，然后按文件 + Range 供流；失败返回 Err 由调用方记录冷却/降级
+#[cfg(target_os = "macos")]
+fn transcode_to_response<R: Runtime>(
+    app: &AppHandle<R>,
+    key: i64,
+    fingerprint: &str,
+    bytes: &[u8],
+    range: Option<&str>,
+) -> Result<Response<Vec<u8>>, String> {
+    let wav = crate::transcode::try_transcode(app, key, fingerprint, bytes)?;
+    let file = std::fs::File::open(&wav).map_err(|e| e.to_string())?;
+    let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+    Ok(serve_file_response(file, "audio/wav", size, range))
+}
+
 /// macOS：在线 FLAC/Ogg 流转码供流。缓存键用曲目身份（cache_key，前端传
 /// 「脚本|平台|歌id|音质」；缺省退回 URL 哈希）——播放 token 每次都会换新，
 /// 绝不能进缓存键，否则同一首歌重复播放永远 miss、每次都重新下载转码。
-/// 首次播放：首块嗅探（proxy_send_inner 返回魔数判定）→ 标记 token → 全量下载
+/// 首次播放：首块嗅探（proxy_send_inner 返回魔数判定）→ 全量下载
 /// → transcode 解码为 WAV（按曲目身份缓存）→ 按文件 + Range 供流；
 /// 再次播放/后续分块：入口直查缓存命中即供流，不再嗅探与下载。
 #[cfg(target_os = "macos")]
@@ -474,29 +572,48 @@ fn serve_remote_macos<R: Runtime>(
 ) -> Response<Vec<u8>> {
     let (key, fingerprint) = transcode_cache_key(target);
     // 转码缓存命中：直接按 Range 供流。缓存文件由 transcode 原子发布，读到即完整。
-    if let Some(wav) = crate::transcode::cached_wav_path(app, key, &fingerprint) {
-        if let Ok(file) = std::fs::File::open(&wav) {
-            let size = file.metadata().map(|m| m.len()).unwrap_or(0);
-            return serve_file_response(file, "audio/wav", size, range);
-        }
+    if let Some(resp) = serve_cached_wav(app, key, &fingerprint, range) {
+        return resp;
     }
-    // 串行化首次转码：持锁期间其他并发 Range 在此等待，完成后二次查缓存直接命中，
-    // 不会重复全量下载、重复解码或并发写同一个缓存文件。
-    let _transcode_guard = match crate::transcode::encode_lock().lock() {
+    let cache_key = format!("{key}-{fingerprint}");
+    // 按缓存键串行化首次转码：同曲目的并发 Range 在此等待，完成后二次查缓存直接命中；
+    // 不同曲目各持自己的锁，互不阻塞。
+    let lock = remote_transcode::key_lock(&cache_key);
+    let _guard = match lock.lock() {
         Ok(g) => g,
         Err(poisoned) => poisoned.into_inner(),
     };
-    if let Some(wav) = crate::transcode::cached_wav_path(app, key, &fingerprint) {
-        if let Ok(file) = std::fs::File::open(&wav) {
-            let size = file.metadata().map(|m| m.len()).unwrap_or(0);
-            return serve_file_response(file, "audio/wav", size, range);
-        }
+    if let Some(resp) = serve_cached_wav(app, key, &fingerprint, range) {
+        return resp;
+    }
+    // 冷却期内（上次全量下载/解码失败）：不再重复全量下载，直接按普通代理返回当前分块
+    if remote_transcode::in_cooldown(&cache_key) {
+        return proxy_send_inner(
+            build_proxy_request(&target.url, range, &target.headers),
+            &target.url,
+            range,
+        )
+        .0;
     }
     if crate::online::proxy_transcode_marked(token) {
         // 标记过但缓存文件丢失（极少数：会话内被清理）：重新全量下载并转码
         return match crate::online::fetch_remote_full(&target.url, &target.headers) {
-            Ok(bytes) => crate::transcode::serve_transcoded(app, key, &fingerprint, &bytes, range),
-            Err(_) => bad_gateway(),
+            Ok(bytes) => match transcode_to_response(app, key, &fingerprint, &bytes, range) {
+                Ok(resp) => {
+                    remote_transcode::clear_failed(&cache_key);
+                    resp
+                }
+                Err(e) => {
+                    log::warn!("music:// 在线流转码失败: {e}");
+                    remote_transcode::mark_failed(&cache_key);
+                    serve_raw(&bytes, range)
+                }
+            },
+            Err(e) => {
+                log::warn!("music:// 在线转码补录下载失败: {e}");
+                remote_transcode::mark_failed(&cache_key);
+                bad_gateway()
+            }
         };
     }
     let is_first_chunk = extract_range_start(range).map(|s| s == 0).unwrap_or(true);
@@ -506,7 +623,6 @@ fn serve_remote_macos<R: Runtime>(
         range,
     );
     if is_first_chunk && sniff_transcode {
-        crate::online::mark_proxy_transcode(token);
         log::info!(
             "music:// 在线流为 FLAC/Ogg（WKWebView 不可解码），全量下载并转码为 WAV: {token}"
         );
@@ -517,17 +633,27 @@ fn serve_remote_macos<R: Runtime>(
         );
         let t0 = std::time::Instant::now();
         return match crate::online::fetch_remote_full(&target.url, &target.headers) {
-            Ok(full) => {
-                let resp = crate::transcode::serve_transcoded(app, key, &fingerprint, &full, range);
-                let _ = app.emit(
-                    crate::online::TRANSCODE_EVENT,
-                    serde_json::json!({ "phase": "done", "ms": t0.elapsed().as_millis() }),
-                );
-                resp
-            }
+            Ok(full) => match transcode_to_response(app, key, &fingerprint, &full, range) {
+                Ok(resp) => {
+                    remote_transcode::clear_failed(&cache_key);
+                    crate::online::mark_proxy_transcode(token);
+                    let _ = app.emit(
+                        crate::online::TRANSCODE_EVENT,
+                        serde_json::json!({ "phase": "done", "ms": t0.elapsed().as_millis() }),
+                    );
+                    resp
+                }
+                Err(e) => {
+                    // 转码失败：记录冷却，降级返回首块原始流（大概率仍不可播，但不更糟）
+                    log::warn!("music:// 在线流转码失败: {e}");
+                    remote_transcode::mark_failed(&cache_key);
+                    resp
+                }
+            },
             Err(e) => {
-                // 转码下载失败：降级返回原始代理响应（大概率仍不可播，但不更糟）
+                // 转码下载失败：记录冷却并降级返回原始代理响应（大概率仍不可播，但不更糟）
                 log::warn!("music:// 在线转码全量下载失败: {e}");
+                remote_transcode::mark_failed(&cache_key);
                 resp
             }
         };

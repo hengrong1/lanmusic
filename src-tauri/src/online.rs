@@ -86,12 +86,58 @@ fn registry() -> &'static Mutex<HashMap<String, Arc<ProxyTarget>>> {
     PROXY_TARGETS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn validate_proxy_url(url: &str) -> Result<(), String> {
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Err("仅支持 http/https 地址".to_string());
+/// 拦截回环 / 内网 / 链路本地等敏感目标：脚本网络桥只允许访问公网地址，
+/// 防止被导入的脚本借 Rust 进程绕过 Worker 沙箱访问本机与内网服务。
+fn host_is_blocked(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => ipv4_is_blocked(ip),
+        Some(url::Host::Ipv6(ip)) => {
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                return ipv4_is_blocked(v4);
+            }
+            let segs = ip.segments();
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || ip.is_unicast_link_local()
+                || (segs[0] & 0xfe00) == 0xfc00
+        }
+        Some(url::Host::Domain(host)) => {
+            let h = host.trim_end_matches('.').to_ascii_lowercase();
+            h == "localhost"
+                || h.ends_with(".localhost")
+                || h == "local"
+                || h.ends_with(".local")
+                || h == "internal"
+                || h.ends_with(".internal")
+        }
+        None => true,
     }
+}
+
+fn ipv4_is_blocked(ip: std::net::Ipv4Addr) -> bool {
+    let o = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || o[0] == 0
+        // 100.64.0.0/10 CGNAT / 运营商内网
+        || (o[0] == 100 && (o[1] & 0xc0) == 64)
+}
+
+fn validate_proxy_url(url: &str) -> Result<(), String> {
     if url.len() > 4096 {
         return Err("URL 过长".to_string());
+    }
+    let parsed = url::Url::parse(url).map_err(|_| "URL 格式非法".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("仅支持 http/https 地址".to_string());
+    }
+    if host_is_blocked(&parsed) {
+        return Err("目标地址受限（不允许访问本机 / 内网地址）".to_string());
     }
     Ok(())
 }
@@ -1102,7 +1148,15 @@ pub fn bridge_client() -> &'static reqwest::blocking::Client {
     CLIENT.get_or_init(|| {
         reqwest::blocking::Client::builder()
             .connect_timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::limited(5))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 5 {
+                    return attempt.error("重定向次数过多");
+                }
+                if host_is_blocked(attempt.url()) {
+                    return attempt.error("重定向目标受限（不允许访问本机 / 内网地址）");
+                }
+                attempt.follow()
+            }))
             // 对齐洛雪 needle：HTTP/1.1 only。reqwest 默认按 ALPN 协商 h2，部分平台网关
             // （酷狗/网易云等）对 h2 与 1.1 的响应行为不同，会造成「洛雪能跑这里不能」
             .http1_only()
@@ -1217,10 +1271,18 @@ pub fn fetch_image(url: &str, headers: &[(String, String)]) -> Result<Vec<u8>, S
         .send()
         .and_then(|r| r.error_for_status())
         .map_err(|e| format!("封面请求失败: {e}"))?;
+    if let Some(t) = resp.content_length() {
+        if t > IMAGE_CAP {
+            return Err(format!("封面过大（{t} 字节，超过 8MB 上限）"));
+        }
+    }
     let mut bytes = Vec::new();
-    resp.take(IMAGE_CAP)
+    resp.take(IMAGE_CAP + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| format!("封面读取失败: {e}"))?;
+    if bytes.len() as u64 > IMAGE_CAP {
+        return Err("封面超过 8MB 上限".to_string());
+    }
     Ok(bytes)
 }
 
@@ -1671,8 +1733,24 @@ fn write_download_tags(dest: &Path, meta: &DownloadMeta) {
         .filter(|s| !s.trim().is_empty())
     {
         let sidecar = dest.with_extension("lrc");
-        match std::fs::write(&sidecar, lrc) {
-            Ok(()) => log::info!("外置歌词已写入: {}", sidecar.display()),
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&sidecar)
+        {
+            Ok(mut f) => {
+                use std::io::Write as _;
+                match f.write_all(lrc.as_bytes()) {
+                    Ok(()) => log::info!("外置歌词已写入: {}", sidecar.display()),
+                    Err(e) => log::warn!("写入外置歌词失败 {}: {e}", sidecar.display()),
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                log::warn!(
+                    "同名外置歌词已存在，跳过写入（不覆盖）: {}",
+                    sidecar.display()
+                );
+            }
             Err(e) => log::warn!("写入外置歌词失败 {}: {e}", sidecar.display()),
         }
     }
@@ -2602,6 +2680,29 @@ const a = 1"#;
         let item = &v.pointer("/result/songs").unwrap()[0];
         assert_eq!(item["id"].as_i64(), Some(186016));
         assert_eq!(item["duration"].as_i64(), Some(269332));
+    }
+
+    #[test]
+    fn validate_proxy_url_blocks_local_and_private_targets() {
+        for bad in [
+            "http://127.0.0.1:8080/x",
+            "http://localhost/x",
+            "http://route.localhost/x",
+            "http://10.0.0.5/x",
+            "http://192.168.1.2/x",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://100.64.1.2/x",
+            "http://[::1]/x",
+            "http://[::ffff:127.0.0.1]/x",
+            "http://foo.local/x",
+            "http://0.0.0.0/x",
+        ] {
+            assert!(validate_proxy_url(bad).is_err(), "{bad} 应被拦截");
+        }
+        assert!(validate_proxy_url("https://example.com/a.mp3").is_ok());
+        assert!(validate_proxy_url("http://111.222.3.4/a.mp3").is_ok());
+        assert!(validate_proxy_url("ftp://example.com/a.mp3").is_err());
+        assert!(validate_proxy_url("not a url").is_err());
     }
 
     #[test]

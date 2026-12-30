@@ -892,7 +892,7 @@ export const usePlayerStore = defineStore('player', () => {
     localStorage.setItem(LS.lastPos, '0')
     const my = ++onlineLoadSeq
     const stale = () => my !== onlineLoadSeq || current.value?.id !== t.id
-    const quality = localStorage.getItem('lm.onlineQuality') ?? '320k'
+    const quality = localStorage.getItem('lm.onlineQuality') ?? 'any'
     const resolveStart = Date.now()
     void loadOnlineLyrics(t, my)
     try {
@@ -935,6 +935,9 @@ export const usePlayerStore = defineStore('player', () => {
       // 失败往往是该曲的上游问题，顺延只会把整个队列都烧一遍）
       const msg = err instanceof Error ? err.message : String(err)
       api.frontendLog('warn', `[online] 解析播放地址失败 ${t.platform}/${t.songmid}: ${msg}`).catch(() => {})
+      // 作废并发中的歌词加载（当前曲与 seq 仍匹配，不主动作废会把歌词写到失败曲目上）
+      ++onlineLoadSeq
+      lyricsLoading.value = false
       resetPlaybackState()
       toast(tr('online.playFailedReason', { title: t.title, msg }), 'error')
     }
