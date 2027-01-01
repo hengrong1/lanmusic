@@ -1,6 +1,6 @@
 [package]
 name = "lanmusic"
-version = "0.6.1"
+version = "0.6.2"
 description = "本地优先的桌面音乐播放器：本地 / WebDAV 音乐库 + 在线音源（公开搜索 + 自定义音源脚本）"
 authors = ["LanMusic contributors"]
 repository = "https://github.com/hengrong1/lanmusic"
