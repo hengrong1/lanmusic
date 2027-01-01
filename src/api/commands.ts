@@ -149,8 +149,38 @@ export const api = {  // 来源管理
   // 播放统计与歌词（M2）
   reportPlay: (id: number) => invoke<void>('report_play', { id }),
   getLyrics: (id: number) => invoke<string | null>('get_lyrics', { id }),
+  /** 当前曲目是否是可直接写入标签的本地音频文件（WebDAV/在线曲目为 false） */
+  trackFileWritable: (trackId: number) => invoke<boolean>('track_file_writable', { trackId }),
+  /** 保存手动替换的歌词覆盖（播放页重搜歌词确认替换后写入）；后续 getLyrics 优先返回该内容。
+   *  writeFile=true 时同时把 fileLyric（缺省 raw）写入本地音频文件内嵌歌词标签 */
+  saveLyricOverride: (
+    trackId: number,
+    raw: string,
+    writeFile = false,
+    fileLyric?: string | null,
+  ) =>
+    invoke<void>('save_lyric_override', {
+      trackId,
+      raw,
+      writeFile,
+      fileLyric: fileLyric ?? null,
+    }),
   /** 重新搜索/提取专辑封面（清缓存 + 「无封面」哨兵后重走提取链）；返回是否拿到封面 */
   refreshCover: (albumId: number) => invoke<boolean>('refresh_cover', { albumId }),
+  /** 用在线搜索结果封面替换专辑封面（下载图片并写入封面缓存）；writeFile=true 时同时写入
+   *  trackId 对应的本地音频文件内嵌封面；返回是否成功 */
+  applyAlbumCover: (
+    albumId: number,
+    url: string,
+    trackId?: number | null,
+    writeFile = false,
+  ) =>
+    invoke<boolean>('apply_album_cover', {
+      albumId,
+      url,
+      trackId: trackId ?? null,
+      writeFile,
+    }),
   /** QRC 逐字歌词解析（Rust 侧解密 + 词级毫秒时间轴，见 src-tauri/src/qrc.rs）；非 QRC 返回 null */
   parseQrc: (raw: string) => invoke<QrcLine[] | null>('parse_qrc', { raw }),
   favoriteToggle: (id: number, fav: boolean) => invoke<void>('favorite_toggle', { id, fav }),

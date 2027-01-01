@@ -7,21 +7,19 @@ import { FullScreenSquareIcon as Fullscreen } from '@solar-icons/vue/linear/full
 import { QuitFullScreenSquareIcon as ExitFullscreen } from '@solar-icons/vue/linear/quit-full-screen-square'
 import { DocumentTextIcon as LyricsIcon } from '@solar-icons/vue/linear/document-text'
 import { GalleryIcon as CoverIcon } from '@solar-icons/vue/linear/gallery'
-import { RefreshIcon as Spinner } from '@solar-icons/vue/linear/refresh'
 import { usePlayerStore } from '@/stores/player'
 import { useAmbient } from '@/composables/useAmbient'
 import { useNowPlayingStyle } from '@/composables/useNowPlayingStyle'
 import { reduceMotion } from '@/composables/useMotionPrefs'
 import { openSettingsDialog } from '@/composables/useSettingsDialog'
 import { useFullscreen } from '@/composables/useFullscreen'
-import { toast } from '@/composables/useToast'
-import { errorText } from '@/i18n/error'
 import { IS_MAC } from '@/utils/platform'
 import { useI18n } from 'vue-i18n'
 import WindowControls from '@/components/WindowControls.vue'
 import TrafficLights from '@/components/TrafficLights.vue'
 import NpSideLayout from '@/components/NpSideLayout.vue'
 import NpStackedLayout from '@/components/NpStackedLayout.vue'
+import NpResearchDialog from '@/components/NpResearchDialog.vue'
 
 const emit = defineEmits<{ close: [] }>()
 const props = defineProps<{ focusHidden?: boolean }>()
@@ -55,41 +53,18 @@ function goEqSettings() {
   openSettingsDialog('audio')
 }
 
-/** 重新搜索歌词：在线曲目重走歌词搜索链（kg 内置 KRC 优先），本地曲目重读歌词文件；
- *  结果用 keyed toast 原地反馈（找到 / 未找到）。歌词加载态由 player.lyricsLoading 驱动 */
-async function researchLyrics() {
-  if (!player.current || player.lyricsLoading) return
-  const ok = await player.refreshLyrics()
+/** 重搜歌词/封面：打开搜索结果弹窗，预览并确认后再替换当前歌词/封面（不直接覆盖） */
+const researchOpen = ref(false)
+const researchMode = ref<'lyrics' | 'cover'>('lyrics')
+function researchLyrics() {
   if (!player.current) return
-  toast(
-    ok ? tr('nowPlaying.lyricsRefreshed') : tr('nowPlaying.lyricsNotFound'),
-    ok ? 'info' : 'error',
-    'np-lyrics-refresh',
-  )
+  researchMode.value = 'lyrics'
+  researchOpen.value = true
 }
-
-/** 重新搜索封面：在线曲目重拉封面（换 token 破缓存），本地清专辑封面缓存重提取；
- *  本地成功后同步重提环境色（封面主色可能已变） */
-const coverRefreshing = ref(false)
-async function researchCover() {
-  if (!player.current || coverRefreshing.value) return
-  coverRefreshing.value = true
-  try {
-    const ok = await player.refreshCover()
-    if (player.current) {
-      const albumId = player.current.albumId
-      if (ok && albumId != null) void setAlbum(albumId, true)
-      toast(
-        ok ? tr('nowPlaying.coverRefreshed') : tr('nowPlaying.coverNotFound'),
-        ok ? 'info' : 'error',
-        'np-cover-refresh',
-      )
-    }
-  } catch (e) {
-    toast(errorText(e), 'error', 'np-cover-refresh')
-  } finally {
-    coverRefreshing.value = false
-  }
+function researchCover() {
+  if (!player.current) return
+  researchMode.value = 'cover'
+  researchOpen.value = true
 }
 
 /** 全屏切换（类似浏览器 F11）：图标随全屏状态在「进入/退出」间切换 */
@@ -125,24 +100,22 @@ const stage = computed(() => (npStyle.value === 'stacked' ? NpStackedLayout : Np
         </button>
       </div>
       <div class="flex h-full items-center gap-1">
-        <!-- 重新搜索歌词 / 封面：手动重试当前曲目的在线歌词与封面 -->
+        <!-- 重新搜索歌词 / 封面：打开搜索结果弹窗，预览确认后再替换当前歌词/封面 -->
         <button
           class="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg text-white/70 transition hover:bg-white/10 hover:text-white disabled:cursor-default disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-white/70"
-          :disabled="!player.current || player.lyricsLoading"
+          :disabled="!player.current"
           v-tooltip="$t('nowPlaying.researchLyrics')"
           @click="researchLyrics"
         >
-          <Spinner v-if="player.lyricsLoading" class="h-5 w-5 animate-spin" />
-          <LyricsIcon v-else class="h-5 w-5" />
+          <LyricsIcon class="h-5 w-5" />
         </button>
         <button
           class="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg text-white/70 transition hover:bg-white/10 hover:text-white disabled:cursor-default disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-white/70"
-          :disabled="!player.current || coverRefreshing"
+          :disabled="!player.current"
           v-tooltip="$t('nowPlaying.researchCover')"
           @click="researchCover"
         >
-          <Spinner v-if="coverRefreshing" class="h-5 w-5 animate-spin" />
-          <CoverIcon v-else class="h-5 w-5" />
+          <CoverIcon class="h-5 w-5" />
         </button>
         <button
           class="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg text-white/70 transition hover:bg-white/10 hover:text-white"
@@ -166,5 +139,8 @@ const stage = computed(() => (npStyle.value === 'stacked' ? NpStackedLayout : Np
     <!-- 中部舞台：布局由装扮面板的预设决定（即时切换）；布局内点击艺人/专辑跳转后关闭播放页。
          focusHidden 继续下传：布局内歌词列的校准浮条也要随专注模式右滑隐藏 -->
     <component :is="stage" :key="npStyle" :focus-hidden="props.focusHidden" @navigate="emit('close')" />
+
+    <!-- 重搜歌词 / 封面：搜索结果 + 预览 + 确认替换 -->
+    <NpResearchDialog :open="researchOpen" :mode="researchMode" @close="researchOpen = false" />
   </div>
 </template>

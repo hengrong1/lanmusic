@@ -154,9 +154,57 @@ pub fn fetch(app: &AppHandle, track_id: i64) -> Result<Option<String>, String> {
     result
 }
 
+/// 读取手动选择的歌词覆盖（播放页重搜歌词确认后写入）
+pub fn read_override(conn: &Connection, track_id: i64) -> Result<Option<String>, String> {
+    conn.query_row(
+        "SELECT raw FROM lyric_overrides WHERE track_id = ?1",
+        params![track_id],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(|e| e.to_string())
+}
+
+/// 保存手动选择的歌词覆盖，并同步歌词搜索索引，使覆盖内容可被歌词搜索命中
+pub fn save_override(conn: &Connection, track_id: i64, raw: &str) -> Result<(), String> {
+    if raw.trim().is_empty() {
+        return Err("歌词内容为空".to_string());
+    }
+    let exists: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM tracks WHERE id = ?1",
+            params![track_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if exists == 0 {
+        return Err(format!("曲目不存在: {track_id}"));
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    conn.execute(
+        "INSERT INTO lyric_overrides (track_id, raw, updated_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(track_id) DO UPDATE SET raw = excluded.raw, updated_at = excluded.updated_at",
+        params![track_id, raw, now],
+    )
+    .map_err(|e| e.to_string())?;
+    conn.execute(
+        "INSERT INTO lyrics_index (track_id, text) VALUES (?1, ?2)
+         ON CONFLICT(track_id) DO UPDATE SET text = excluded.text",
+        params![track_id, raw],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 fn fetch_inner(app: &AppHandle, track_id: i64) -> Result<Option<String>, String> {
     let state = app.state::<AppState>();
     let conn = state.db.lock().map_err(|e| e.to_string())?;
+    if let Some(raw) = read_override(&conn, track_id)? {
+        return Ok(Some(raw));
+    }
     let row = conn
         .query_row(
             "SELECT t.source_id, t.path, l.path, t.has_embedded_lyrics, t.meta_state
@@ -355,5 +403,48 @@ mod tests {
             Some(LyricSrc::Lrc)
         );
         assert_eq!(lyric_ext_kind("http://x/a.txt"), None);
+    }
+
+    #[test]
+    fn lyric_override_round_trip_and_updates_search_index() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE tracks (id INTEGER PRIMARY KEY);
+             CREATE TABLE lyric_overrides (track_id INTEGER PRIMARY KEY, raw TEXT NOT NULL, updated_at INTEGER NOT NULL);
+             CREATE TABLE lyrics_index (track_id INTEGER PRIMARY KEY, text TEXT NOT NULL);
+             INSERT INTO tracks (id) VALUES (1);",
+        )
+        .unwrap();
+        assert_eq!(read_override(&conn, 1).unwrap(), None);
+        assert!(save_override(&conn, 1, "  ").is_err());
+        assert!(save_override(&conn, 999, "[00:00]x").is_err());
+
+        save_override(&conn, 1, "[00:00]第一版").unwrap();
+        assert_eq!(
+            read_override(&conn, 1).unwrap().as_deref(),
+            Some("[00:00]第一版")
+        );
+        let indexed: String = conn
+            .query_row(
+                "SELECT text FROM lyrics_index WHERE track_id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexed, "[00:00]第一版");
+
+        save_override(&conn, 1, "[00:00]第二版").unwrap();
+        assert_eq!(
+            read_override(&conn, 1).unwrap().as_deref(),
+            Some("[00:00]第二版")
+        );
+        let indexed: String = conn
+            .query_row(
+                "SELECT text FROM lyrics_index WHERE track_id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexed, "[00:00]第二版");
     }
 }

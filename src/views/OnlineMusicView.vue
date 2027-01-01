@@ -175,6 +175,11 @@ function enqueueRow(r: ResultRow) {
   player.enqueue(toQueueTrack(r, stableOnlineTrackId(r.platform, r.songmid)))
 }
 
+/** 封面图加载失败（代理 404/上游无图）：撤掉 img 露出占位图标，避免破图 */
+function onCoverError(row: ResultRow) {
+  row.coverToken = null
+}
+
 function playRow(i: number) {
   player.playList(queueTracks(), i)
 }
@@ -433,6 +438,7 @@ function goSourceSettings() {
                 class="h-full w-full object-cover"
                 loading="lazy"
                 alt=""
+                @error="onCoverError(r)"
               />
               <div v-else class="flex h-full w-full items-center justify-center text-zinc-300 dark:text-zinc-600">
                 <MusicNote class="h-4 w-4" />
@@ -510,8 +516,11 @@ function goSourceSettings() {
             :key="e.platform"
             class="flex items-center gap-1.5 text-xs text-amber-600 dark:text-amber-400"
           >
-            <InfoCircle class="h-3.5 w-3.5" />
-            <span>{{ platformLabel(e.platform) }}：{{ e.message }}</span>
+            <InfoCircle class="h-3.5 w-3.5 shrink-0" />
+            <span
+              class="min-w-0 truncate"
+              :title="`${platformLabel(e.platform)}：${errorText(e.message)}`"
+            >{{ platformLabel(e.platform) }}：{{ errorText(e.message) }}</span>
           </div>
         </div>
       </template>

@@ -174,6 +174,13 @@ CREATE TABLE IF NOT EXISTS lyrics_index (
   text TEXT NOT NULL
 );
 
+-- 手动替换的歌词覆盖：播放页重搜歌词确认替换后写入，优先于外挂/内嵌歌词
+CREATE TABLE IF NOT EXISTS lyric_overrides (
+  track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+  raw TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS app_settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL

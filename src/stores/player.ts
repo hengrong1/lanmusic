@@ -12,11 +12,14 @@ import { toast } from '@/composables/useToast'
 import { t as tr } from '@/i18n/translate'
 import {
   activeLineIndex,
+  composeExternalLrc,
   foldQrcSubLines,
   parseLrc,
   parseWordLrc,
   plainLines,
+  wordLrcToLineLrc,
   type LrcLine,
+  type LyricBundleText,
 } from '@/utils/lrc'
 import { looksBinaryish, looksLikeHexQrc, qrcToLrcLines } from '@/utils/qrc'
 import { insertNextAfter } from '@/utils/queue'
@@ -130,6 +133,10 @@ export const usePlayerStore = defineStore('player', () => {
 
   /** 歌词请求序号：连续切歌时旧请求的慢回包直接丢弃，防止 A 的歌词写到 B 身上 */
   let lyricsSeq = 0
+  /** 在线曲目歌词请求序号（重搜确认替换时作废旧的后台加载） */
+  let onlineLyricSeq = 0
+  /** 本会话内用户手动替换的在线歌词（在线曲目不入库，切歌回来仍保留选择） */
+  const onlineLyricOverrides = new Map<number, LyricBundleText>()
   /** 歌词文本 → 解析应用（QRC 逐字 / 字级 LRC / 行级 LRC / 纯文本）；isStale 防旧回包写脏。
    *  库曲目（getLyrics → parseQrc）与在线曲目（脚本 lyric）共用这一条解析管线 */
   /** 子歌词（翻译/音译）行与主歌词行的起点匹配容差：酷狗 KRC 转换是同毫秒精确对齐，
@@ -278,34 +285,63 @@ export const usePlayerStore = defineStore('player', () => {
       lyricsPlain.value = null
       lyricsWordLines.value = null
       lyricsUnsupported.value = false
-      void loadOnlineLyrics(t, onlineLoadSeq)
+      void loadOnlineLyrics(t, ++onlineLyricSeq)
       return
     }
     void loadLyrics(t)
   }
 
-  /** 重新搜索/重载当前曲目歌词（播放页手动操作）：
-   *  在线曲目重走歌词搜索链（kg 内置 KRC → 脚本 lyric → 平台接口），本地曲目重读文件；
-   *  先清空现有歌词展示（重新搜索无结果时不能残留旧歌词）。返回是否拿到歌词 */
-  async function refreshLyrics(): Promise<boolean> {
-    const t = current.value
-    if (!t) return false
-    if (isOnlineTrack(t)) {
-      lyricsLines.value = null
-      lyricsPlain.value = null
-      lyricsWordLines.value = null
-      lyricsUnsupported.value = false
-      await loadOnlineLyrics(t, onlineLoadSeq)
-    } else {
-      await loadLyrics(t)
-    }
-    if (current.value?.id !== t.id) return false
+  function hasDisplayableLyrics(): boolean {
     return !!(
       lyricsLines.value?.length ||
       lyricsWordLines.value?.length ||
       lyricsPlain.value?.length ||
       lyricsUnsupported.value
     )
+  }
+
+  /** 应用用户在重搜歌词弹窗中预览并确认替换的歌词：
+   *  - 在线曲目：直接应用（渲染状态 + 本会话覆盖缓存，避免重播同曲时被默认歌词覆盖）；
+   *  - 本地/WebDAV 曲目：把选定歌词合成副行后写入后端覆盖表，再按现有歌词链路重读；
+   *    `writeFile=true` 时额外把主歌词降为行级 LRC 写入本地音频文件内嵌歌词标签。
+   *  只有用户确认选择后才调用，不再一进来就替换当前歌词 */
+  async function applyLyricChoice(
+    bundle: LyricBundleText,
+    opts?: { writeFile?: boolean },
+  ): Promise<boolean> {
+    const t = current.value
+    const lyric = bundle.lyric?.trim()
+    if (!t || !lyric) return false
+    if (isOnlineTrack(t)) {
+      ++onlineLyricSeq
+      lyricsLoading.value = false
+      lyricsLines.value = null
+      lyricsPlain.value = null
+      lyricsWordLines.value = null
+      lyricsUnsupported.value = false
+      const chosen: LyricBundleText = {
+        lyric: bundle.lyric ?? null,
+        trans: bundle.trans ?? null,
+        roma: bundle.roma ?? null,
+      }
+      onlineLyricOverrides.set(t.id, chosen)
+      const trackId = t.id
+      await applyLyricRaw(lyric, () => current.value?.id !== trackId, {
+        trans: chosen.trans,
+        roma: chosen.roma,
+      })
+      return current.value?.id === trackId && hasDisplayableLyrics()
+    }
+    const raw = composeExternalLrc(lyric, { trans: bundle.trans, roma: bundle.roma })
+    const writeFile = opts?.writeFile ?? false
+    await api.saveLyricOverride(
+      t.id,
+      raw,
+      writeFile,
+      writeFile ? wordLrcToLineLrc(lyric) : null,
+    )
+    await loadLyrics(t)
+    return current.value?.id === t.id && hasDisplayableLyrics()
   }
 
   /** 读取某曲目的持久化歌词偏移 */
@@ -809,7 +845,14 @@ export const usePlayerStore = defineStore('player', () => {
     lyricsLoading.value = true
     try {
       const online = useOnlineSourcesStore()
-      const stale = () => seq !== onlineLoadSeq || current.value?.id !== t.id
+      const stale = () => seq !== onlineLyricSeq || current.value?.id !== t.id
+      // 本会话手动替换过歌词：直接用所选内容，避免重播时被默认歌词覆盖
+      const chosen = onlineLyricOverrides.get(t.id)
+      if (chosen?.lyric) {
+        if (stale()) return
+        await applyLyricRaw(chosen.lyric, stale, { trans: chosen.trans, roma: chosen.roma })
+        return
+      }
       // 与下载共用的取词优先级：kg/tx 内置逐字优先，其余先脚本；脚本缺副歌词时平台接口补齐
       const bundle = await fetchPreferredOnlineLyric(
         t.platform,
@@ -828,35 +871,34 @@ export const usePlayerStore = defineStore('player', () => {
     } catch {
       /* 脚本/接口都不支持：静默无歌词 */
     } finally {
-      if (seq === onlineLoadSeq && current.value?.id === t.id) lyricsLoading.value = false
+      if (seq === onlineLyricSeq && current.value?.id === t.id) lyricsLoading.value = false
     }
   }
 
-  /** 重新搜索当前曲目封面（播放页手动操作）。返回是否拿到了封面：
-   *  - 在线曲目：重登记封面 token（换 token = 换 URL，强制绕过 WebView 图片缓存重拉）；
-   *    歌曲未带封面 URL 时按「歌名 歌手」在所属平台重搜一次取首条有图结果
-   *  - 本地/WebDAV：清专辑封面缓存与「无封面」哨兵后重走提取链（Rust refresh_cover），
+  /** 应用用户在重搜封面弹窗中预览并确认替换的封面：
+   *  - 在线曲目：直接更新曲目封面 URL/token（播放页与播放条即时刷新）；
+   *  - 本地/WebDAV：下载所选远端封面写入专辑封面缓存（Rust apply_album_cover），
+   *    `writeFile=true` 时同时写入当前本地曲目的内嵌封面标签；
    *    成功后 bump 封面 URL 版本号让各处封面图即时刷新 */
-  async function refreshCover(): Promise<boolean> {
+  async function applyCoverChoice(
+    albumPic: string | null,
+    token?: string | null,
+    opts?: { writeFile?: boolean },
+  ): Promise<boolean> {
     const t = current.value
-    if (!t) return false
+    if (!t || !albumPic) return false
     if (isOnlineTrack(t)) {
-      let pic = t.albumPic ?? null
-      if (!pic) {
-        const kw = [t.title, t.artist].filter(Boolean).join(' ').trim()
-        if (!kw) return false
-        const res = await api.onlineSearch(kw, [t.platform], 5).catch(() => null)
-        pic = res?.results.find((r) => r.albumPic)?.albumPic ?? null
-        if (!pic) return false
-        t.albumPic = pic
+      let coverToken = token ?? null
+      if (!coverToken) {
+        coverToken = await useOnlineSourcesStore().coverToken(albumPic).catch(() => null)
       }
-      const token = await api.onlineProxyRegister(pic, [])
-      if (current.value?.id !== t.id) return false
-      t.coverToken = token
+      if (!coverToken || current.value?.id !== t.id) return false
+      t.albumPic = albumPic
+      t.coverToken = coverToken
       return true
     }
     if (t.albumId == null) return false
-    const ok = await api.refreshCover(t.albumId).catch(() => false)
+    const ok = await api.applyAlbumCover(t.albumId, albumPic, t.id, opts?.writeFile ?? false)
     if (ok) bumpCoverVersion(t.albumId)
     return ok
   }
@@ -894,7 +936,7 @@ export const usePlayerStore = defineStore('player', () => {
     const stale = () => my !== onlineLoadSeq || current.value?.id !== t.id
     const quality = localStorage.getItem('lm.onlineQuality') ?? 'any'
     const resolveStart = Date.now()
-    void loadOnlineLyrics(t, my)
+    void loadOnlineLyrics(t, ++onlineLyricSeq)
     try {
       const online = useOnlineSourcesStore()
       const { src, token, quality: resolvedQuality } = await online.trackSrc(t, quality)
@@ -937,6 +979,7 @@ export const usePlayerStore = defineStore('player', () => {
       api.frontendLog('warn', `[online] 解析播放地址失败 ${t.platform}/${t.songmid}: ${msg}`).catch(() => {})
       // 作废并发中的歌词加载（当前曲与 seq 仍匹配，不主动作废会把歌词写到失败曲目上）
       ++onlineLoadSeq
+      ++onlineLyricSeq
       lyricsLoading.value = false
       resetPlaybackState()
       toast(tr('online.playFailedReason', { title: t.title, msg }), 'error')
@@ -1544,8 +1587,8 @@ export const usePlayerStore = defineStore('player', () => {
     hasLyricTranslation,
     toggleLyricTranslation,
     reloadLyrics,
-    refreshLyrics,
-    refreshCover,
+    applyLyricChoice,
+    applyCoverChoice,
     activeLyricIndex,
     playList,
     playAt,

@@ -105,7 +105,17 @@ pub mod webdav {
         let resp = req
             .body(r#"<?xml version="1.0"?><D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/><D:getcontentlength/></D:prop></D:propfind>"#)
             .send()
-            .map_err(|e| crate::error::err1(crate::error::codes::WEBDAV_PROPFIND_FAILED, "error", e))?;
+            .map_err(|e| {
+                log::warn!(
+                    "WebDAV PROPFIND 失败 {}: {e}",
+                    crate::online::redact_url_for_log(dir.as_str())
+                );
+                crate::error::err1(
+                    crate::error::codes::WEBDAV_PROPFIND_FAILED,
+                    "error",
+                    crate::error::http_error_text(&e),
+                )
+            })?;
         if !resp.status().is_success() {
             crate::diagnostics::webdav_done(false, started.elapsed().as_millis() as u64);
             return Err(crate::error::err1(
@@ -290,7 +300,15 @@ pub mod webdav {
         }
         let resp = req.send().map_err(|e| {
             crate::diagnostics::webdav_done(false, started.elapsed().as_millis() as u64);
-            crate::error::err1(crate::error::codes::DOWNLOAD_FAILED, "error", e)
+            log::warn!(
+                "WebDAV 下载失败 {}: {e}",
+                crate::online::redact_url_for_log(url.as_str())
+            );
+            crate::error::err1(
+                crate::error::codes::DOWNLOAD_FAILED,
+                "error",
+                crate::error::http_error_text(&e),
+            )
         })?;
         if !resp.status().is_success() {
             crate::diagnostics::webdav_done(false, started.elapsed().as_millis() as u64);
@@ -313,7 +331,15 @@ pub mod webdav {
         }
         let resp = req.send().map_err(|e| {
             crate::diagnostics::webdav_done(false, started.elapsed().as_millis() as u64);
-            crate::error::err1(crate::error::codes::LYRICS_DOWNLOAD_FAILED, "error", e)
+            log::warn!(
+                "WebDAV 歌词下载失败 {}: {e}",
+                crate::online::redact_url_for_log(url.as_str())
+            );
+            crate::error::err1(
+                crate::error::codes::LYRICS_DOWNLOAD_FAILED,
+                "error",
+                crate::error::http_error_text(&e),
+            )
         })?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             crate::diagnostics::webdav_done(true, started.elapsed().as_millis() as u64);

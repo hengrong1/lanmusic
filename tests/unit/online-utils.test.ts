@@ -14,7 +14,8 @@ import {
 } from '../../src/utils/lrc.ts'
 import { createOnlineTrackIdAllocator } from '../../src/utils/onlineTrackId.ts'
 import { selectRestoredLocalQueue } from '../../src/utils/queueRestore.ts'
-import { fetchPreferredOnlineLyric } from '../../src/utils/onlineLyricChain.ts'
+import { fetchPreferredOnlineLyric, fetchOnlineLyricVariants } from '../../src/utils/onlineLyricChain.ts'
+import { lyricPreviewLines, lyricTextKind, researchKeyword } from '../../src/utils/lyricPreview.ts'
 
 test('composeExternalLrc round-trips word timing, single-word roma and drifted trans', () => {
   const main =
@@ -159,6 +160,37 @@ test('fetchPreferredOnlineLyric prefers builtin word lyric and caches builtin ca
   })
 })
 
+test('fetchOnlineLyricVariants returns word and line candidates in platform preference order', async () => {
+  const fetchers = {
+    builtin: async () => ({
+      lyric: '[0:00.000]你[0:00.500]好[0:02.000]\n',
+      trans: '平台译文',
+      roma: null,
+    }),
+    script: async () => ({ lyric: '[00:00.00]你好\n', tlyric: null, rlyric: null }),
+  }
+  const kg = await fetchOnlineLyricVariants('kg', fetchers)
+  assert.deepEqual(kg.map((v) => v.source), ['builtin', 'script'])
+  assert.equal(kg[0].bundle.trans, '平台译文')
+
+  const kw = await fetchOnlineLyricVariants('kw', fetchers)
+  assert.deepEqual(kw.map((v) => v.source), ['script', 'builtin'])
+  assert.equal(kw[0].bundle.trans, '平台译文', '脚本缺翻译时用平台接口结果补齐')
+
+  const same = await fetchOnlineLyricVariants('kg', {
+    builtin: async () => ({ lyric: '[00:00]一样', trans: null, roma: null }),
+    script: async () => ({ lyric: '[00:00]一样' }),
+  })
+  assert.equal(same.length, 1, '两路内容完全相同时去重')
+})
+
+test('lyricTextKind classifies word, line and plain text', () => {
+  assert.equal(lyricTextKind('[0:00.000]你[0:00.500]好[0:02.000]\n'), 'word')
+  assert.equal(lyricTextKind('[00:00.00]你好\n'), 'line')
+  assert.equal(lyricTextKind('第一行\n第二行'), 'plain')
+  assert.equal(lyricTextKind(null), 'plain')
+})
+
 test('worker crypto shim matches Node crypto across modes and RSA key formats', () => {
   const src = fs.readFileSync(new URL('../../src/worker/sourceWorker.ts', import.meta.url), 'utf8')
   let js = ts.transpileModule(src, {
@@ -207,4 +239,20 @@ test('worker crypto shim matches Node crypto across modes and RSA key formats', 
     assert.ok(got.equals(expected), `rsaEncrypt ${format}`)
   }
   assert.equal(t.md5Hex('abc'), '900150983cd24fb0d6963f7d28e17f72')
+})
+
+test('lyricPreviewLines handles word LRC, line LRC and plain text', () => {
+  const word = '[0:00.000]你[0:00.500]好[0:02.000]\n[0:05.000]啊[0:07.000]\n'
+  assert.deepEqual(lyricPreviewLines(word), ['你好', '啊'])
+  assert.deepEqual(lyricPreviewLines('[00:00.00]第一句\n[00:05.00]第二句\n'), ['第一句', '第二句'])
+  assert.deepEqual(lyricPreviewLines('第一行\n\n第二行\n'), ['第一行', '第二行'])
+  assert.deepEqual(lyricPreviewLines(null), [])
+  assert.deepEqual(lyricPreviewLines('  '), [])
+})
+
+test('researchKeyword joins title and artist without extra spaces', () => {
+  assert.equal(researchKeyword('晴天', '周杰伦'), '晴天 周杰伦')
+  assert.equal(researchKeyword('晴天', null), '晴天')
+  assert.equal(researchKeyword(' ', 'A'), 'A')
+  assert.equal(researchKeyword(null, null), '')
 })

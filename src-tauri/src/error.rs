@@ -157,9 +157,57 @@ pub fn err1(code: &'static str, key: &'static str, value: impl std::fmt::Display
     AppErr::new(code).param(key, value).build()
 }
 
+/// HTTP 状态码 → 简短的失败原因（用户提示用，避免露出英文原文与长 URL）
+pub fn http_status_text(code: u16) -> String {
+    match code {
+        400 => "请求参数有误（HTTP 400）".to_string(),
+        401 | 403 => format!("访问被拒绝（HTTP {code}）"),
+        404 => "接口不存在（HTTP 404）".to_string(),
+        408 => "请求超时（HTTP 408）".to_string(),
+        429 => "请求过于频繁（HTTP 429）".to_string(),
+        500..=599 => format!("服务暂时不可用（HTTP {code}）"),
+        _ => format!("服务返回异常（HTTP {code}）"),
+    }
+}
+
+/// 把 reqwest 错误收敛成用户可读的短句（丢掉 `for url (…)` 等长技术细节）。
+/// 完整错误由调用方记录到日志，这里只负责界面提示。
+pub fn http_error_text(e: &reqwest::Error) -> String {
+    if let Some(status) = e.status() {
+        return http_status_text(status.as_u16());
+    }
+    if e.is_timeout() {
+        return "请求超时，请稍后重试".to_string();
+    }
+    if e.is_connect() {
+        return "无法连接服务器，请检查网络".to_string();
+    }
+    if e.is_redirect() {
+        return "重定向次数过多".to_string();
+    }
+    if e.is_decode() {
+        return "响应数据解析失败".to_string();
+    }
+    if e.is_body() {
+        return "响应读取失败".to_string();
+    }
+    "网络请求失败".to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn http_status_text_is_short_and_actionable() {
+        assert_eq!(http_status_text(403), "访问被拒绝（HTTP 403）");
+        assert_eq!(http_status_text(404), "接口不存在（HTTP 404）");
+        assert_eq!(http_status_text(429), "请求过于频繁（HTTP 429）");
+        assert_eq!(http_status_text(500), "服务暂时不可用（HTTP 500）");
+        assert_eq!(http_status_text(503), "服务暂时不可用（HTTP 503）");
+        assert_eq!(http_status_text(418), "服务返回异常（HTTP 418）");
+        assert!(http_status_text(500).len() < 40);
+    }
 
     #[test]
     fn envelope_without_params() {

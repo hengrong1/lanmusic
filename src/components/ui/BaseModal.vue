@@ -9,7 +9,7 @@ const props = withDefaults(
     open: boolean
     title?: string
     closable?: boolean
-    size?: 'sm' | 'md' | 'lg'
+    size?: 'sm' | 'md' | 'lg' | 'xl'
     /** 层：dialog = 普通弹窗（有别的弹窗开着时，它盖住对方）；
      *  prompt = 确认类弹窗，必须压在**任何**普通弹窗之上（如关闭确认、设置里的二次确认）。
      *  层值见 useDialogPrefs.ts 的层叠表，别在这里手填 z 类。 */
@@ -34,6 +34,7 @@ const sizeClasses = {
   sm: 'max-w-sm',
   md: 'max-w-md',
   lg: 'max-w-lg',
+  xl: 'max-w-3xl',
 }
 
 function onKey(e: KeyboardEvent) {

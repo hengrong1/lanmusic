@@ -271,7 +271,7 @@ pub fn fetch_remote_full(url: &str, headers: &[(String, String)]) -> Result<Vec<
     let resp = r
         .send()
         .and_then(|r| r.error_for_status())
-        .map_err(|e| format!("全量下载失败: {e}"))?;
+        .map_err(|e| online_http_error("在线转码下载", url, &e))?;
     let total = resp.content_length();
     if let Some(len) = total {
         if len > REMOTE_TRANSCODE_MAX_BYTES {
@@ -516,10 +516,13 @@ pub fn fetch_script_from_url(url: &str) -> Result<String, String> {
         .header("User-Agent", UA_DESKTOP)
         .timeout(Duration::from_secs(30))
         .send()
-        .map_err(|e| format!("下载脚本失败: {e}"))?;
+        .map_err(|e| online_http_error("下载脚本", url, &e))?;
     let status = resp.status();
     if !status.is_success() {
-        return Err(format!("下载脚本失败: HTTP {status}"));
+        return Err(format!(
+            "下载脚本失败：{}",
+            crate::error::http_status_text(status.as_u16())
+        ));
     }
     let mut bytes = Vec::new();
     resp.take(SCRIPT_CAP + 1)
@@ -715,6 +718,22 @@ fn run_search(
     }
 }
 
+/// 搜索请求失败：日志保留完整原因（URL 脱敏），返回给界面只给简短原因
+fn search_http_error(label: &str, url: &str, e: &reqwest::Error) -> String {
+    log::warn!("[搜索] {label}请求失败 {}: {e}", redact_url_for_log(url));
+    if e.is_decode() {
+        "搜索响应格式异常".to_string()
+    } else {
+        crate::error::http_error_text(e)
+    }
+}
+
+/// 其他在线网络请求失败：日志保留完整原因（URL 脱敏），返回简短原因
+fn online_http_error(label: &str, url: &str, e: &reqwest::Error) -> String {
+    log::warn!("[在线] {label}失败 {}: {e}", redact_url_for_log(url));
+    crate::error::http_error_text(e)
+}
+
 fn search_client() -> &'static reqwest::blocking::Client {
     static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
@@ -786,13 +805,16 @@ fn search_kw(
         .send()
         .and_then(|r| r.error_for_status())
         .and_then(|r| r.text())
-        .map_err(|e| format!("请求酷我搜索失败: {e}"))?;
+        .map_err(|e| search_http_error("酷我搜索", &url, &e))?;
     let v: serde_json::Value = serde_json::from_str(&relax_single_quotes(&text))
-        .map_err(|e| format!("解析酷我搜索失败: {e}"))?;
+        .map_err(|e| {
+            log::warn!("[搜索] 酷我搜索响应解析失败: {e}");
+            "搜索响应格式异常".to_string()
+        })?;
     let list = v
         .get("abslist")
         .and_then(|x| x.as_array())
-        .ok_or_else(|| "酷我搜索响应缺少 abslist".to_string())?;
+        .ok_or_else(|| "搜索响应格式异常".to_string())?;
     let mut out = Vec::new();
     for item in list {
         let Some(rid) = get_str(item, "MUSICRID")
@@ -866,11 +888,11 @@ fn search_kg(
         .send()
         .and_then(|r| r.error_for_status())
         .and_then(|r| r.json())
-        .map_err(|e| format!("请求酷狗搜索失败: {e}"))?;
+        .map_err(|e| search_http_error("酷狗搜索", &url, &e))?;
     let list = v
         .pointer("/data/lists")
         .and_then(|x| x.as_array())
-        .ok_or_else(|| "酷狗搜索响应缺少 data.lists".to_string())?;
+        .ok_or_else(|| "搜索响应格式异常".to_string())?;
     let mut out = Vec::new();
     for item in list {
         // 洛雪口径：kg 的 songmid = hash（小写）
@@ -938,11 +960,11 @@ fn search_tx(
         .send()
         .and_then(|r| r.error_for_status())
         .and_then(|r| r.json())
-        .map_err(|e| format!("请求 QQ 音乐搜索失败: {e}"))?;
+        .map_err(|e| search_http_error("QQ 音乐搜索", &url, &e))?;
     let list = v
         .pointer("/data/song/list")
         .and_then(|x| x.as_array())
-        .ok_or_else(|| "QQ 音乐搜索响应缺少 data.song.list".to_string())?;
+        .ok_or_else(|| "搜索响应格式异常".to_string())?;
     let mut out = Vec::new();
     for item in list {
         let Some(songmid) = get_str(item, "songmid").filter(|s| !s.is_empty()) else {
@@ -1019,11 +1041,11 @@ fn search_wy(
         .send()
         .and_then(|r| r.error_for_status())
         .and_then(|r| r.json())
-        .map_err(|e| format!("请求网易云音乐搜索失败: {e}"))?;
+        .map_err(|e| search_http_error("网易云音乐搜索", &url, &e))?;
     let list = v
         .pointer("/result/songs")
         .and_then(|x| x.as_array())
-        .ok_or_else(|| "网易云音乐搜索响应缺少 result.songs".to_string())?;
+        .ok_or_else(|| "搜索响应格式异常".to_string())?;
     let mut out = Vec::new();
     for item in list {
         let Some(id) = item.get("id").and_then(|x| x.as_i64()) else {
@@ -1193,8 +1215,12 @@ pub fn bridge_http(req: ProxyHttpRequest) -> Result<ProxyHttpResponse, String> {
     let timeout = Duration::from_millis(req.timeout_ms.unwrap_or(20_000).clamp(1, 60_000));
     r = r.timeout(timeout);
     let resp = r.send().map_err(|e| {
-        log::warn!("[音源桥] {} 请求失败: {e}", req.url);
-        format!("请求失败: {e}")
+        log::warn!(
+            "[音源桥] {} {} 请求失败: {e}",
+            req.method,
+            redact_url_for_log(&req.url)
+        );
+        format!("请求失败：{}", crate::error::http_error_text(&e))
     })?;
     let status = resp.status();
     let status_message = status.canonical_reason().unwrap_or("").to_string();
@@ -1264,13 +1290,21 @@ pub(crate) fn redact_url_for_log(raw: &str) -> String {
 pub fn fetch_image(url: &str, headers: &[(String, String)]) -> Result<Vec<u8>, String> {
     validate_proxy_url(url)?;
     let mut r = bridge_client().get(url).timeout(Duration::from_secs(20));
+    let mut has_ua = false;
     for (k, v) in headers {
+        if k.eq_ignore_ascii_case("user-agent") && !v.trim().is_empty() {
+            has_ua = true;
+        }
         r = r.header(k.as_str(), v);
+    }
+    // 部分图床（如酷狗 singerimg）对无 UA 请求直接返回 403：与网络桥一致补浏览器 UA
+    if !has_ua {
+        r = r.header("User-Agent", UA_DESKTOP);
     }
     let resp = r
         .send()
         .and_then(|r| r.error_for_status())
-        .map_err(|e| format!("封面请求失败: {e}"))?;
+        .map_err(|e| online_http_error("封面请求", url, &e))?;
     if let Some(t) = resp.content_length() {
         if t > IMAGE_CAP {
             return Err(format!("封面过大（{t} 字节，超过 8MB 上限）"));
@@ -1647,7 +1681,7 @@ pub fn download_file(
     let mut resp = r
         .send()
         .and_then(|r| r.error_for_status())
-        .map_err(|e| format!("下载请求失败: {e}"))?;
+        .map_err(|e| online_http_error("在线下载请求", url, &e))?;
     let total = resp.content_length();
     let content_type = resp
         .headers()
@@ -1683,22 +1717,6 @@ pub struct DownloadMeta {
 
 const TAG_COVER_CAP: u64 = 8 * 1024 * 1024;
 
-/// 按魔数嗅探图片 MIME（标签嵌入封面用）
-fn sniff_image_mime(bytes: &[u8]) -> Option<lofty::picture::MimeType> {
-    use lofty::picture::MimeType;
-    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
-        Some(MimeType::Png)
-    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        Some(MimeType::Jpeg)
-    } else if bytes.len() > 6 && bytes.starts_with(b"GIF8") {
-        Some(MimeType::Gif)
-    } else if bytes.len() > 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
-        Some(MimeType::Unknown("image/webp".into()))
-    } else {
-        None
-    }
-}
-
 /// 从封面代理 token 取图片字节（registry 查 URL，走网络桥）。失败返回 None，
 /// 不阻塞下载（标签其余字段照常写入）。
 fn fetch_cover_bytes(token: &str) -> Option<(Vec<u8>, lofty::picture::MimeType)> {
@@ -1718,7 +1736,7 @@ fn fetch_cover_bytes(token: &str) -> Option<(Vec<u8>, lofty::picture::MimeType)>
     if bytes.len() as u64 > TAG_COVER_CAP {
         return None;
     }
-    let mime = sniff_image_mime(&bytes)?;
+    let mime = crate::metadata::sniff_image_mime(&bytes)?;
     Some((bytes, mime))
 }
 
@@ -1876,7 +1894,7 @@ pub fn fetch_lyric(platform: &str, songmid: &str) -> Result<Option<LyricResult>,
                 .send()
                 .and_then(|r| r.error_for_status())
                 .and_then(|r| r.json())
-                .map_err(|e| format!("请求酷我歌词失败: {e}"))?;
+                .map_err(|e| online_http_error("酷我歌词请求", &url, &e))?;
             if v.get("code").and_then(|x| x.as_i64()) != Some(200) {
                 return Ok(None);
             }
@@ -1916,7 +1934,7 @@ pub fn fetch_lyric(platform: &str, songmid: &str) -> Result<Option<LyricResult>,
                 .send()
                 .and_then(|r| r.error_for_status())
                 .and_then(|r| r.json())
-                .map_err(|e| format!("请求网易云歌词失败: {e}"))?;
+                .map_err(|e| online_http_error("网易云歌词请求", &url, &e))?;
             let pick = |ptr: &str| {
                 v.pointer(ptr)
                     .and_then(|x| x.as_str())
@@ -1948,7 +1966,7 @@ pub fn fetch_lyric(platform: &str, songmid: &str) -> Result<Option<LyricResult>,
                 .send()
                 .and_then(|r| r.error_for_status())
                 .and_then(|r| r.json())
-                .map_err(|e| format!("请求酷狗歌词搜索失败: {e}"))?;
+                .map_err(|e| online_http_error("酷狗歌词搜索", &surl, &e))?;
             let Some(cand) = sv
                 .get("candidates")
                 .and_then(|x| x.as_array())
@@ -1972,7 +1990,7 @@ pub fn fetch_lyric(platform: &str, songmid: &str) -> Result<Option<LyricResult>,
                 .send()
                 .and_then(|r| r.error_for_status())
                 .and_then(|r| r.json())
-                .map_err(|e| format!("请求酷狗歌词下载失败: {e}"))?;
+                .map_err(|e| online_http_error("酷狗歌词下载", &durl, &e))?;
             let Some(content_b64) = dv.get("content").and_then(|x| x.as_str()) else {
                 return Ok(None);
             };
@@ -2014,7 +2032,7 @@ pub fn fetch_lyric(platform: &str, songmid: &str) -> Result<Option<LyricResult>,
                 .send()
                 .and_then(|r| r.error_for_status())
                 .and_then(|r| r.json())
-                .map_err(|e| format!("请求 QQ 歌词失败: {e}"))?;
+                .map_err(|e| online_http_error("QQ 歌词请求", &url, &e))?;
             let pick = |key: &str| {
                 v.get(key)
                     .and_then(|x| x.as_str())
