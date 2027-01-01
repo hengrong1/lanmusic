@@ -340,6 +340,8 @@ export const usePlayerStore = defineStore('player', () => {
       writeFile,
       writeFile ? wordLrcToLineLrc(lyric) : null,
     )
+    // 保存期间已切歌：不要在此时 loadLyrics(t)（会清空并占用新曲目的歌词状态）
+    if (current.value?.id !== t.id) return false
     await loadLyrics(t)
     return current.value?.id === t.id && hasDisplayableLyrics()
   }

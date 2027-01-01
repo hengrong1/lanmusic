@@ -13,7 +13,7 @@ import { usePlayerStore } from '@/stores/player'
 import { useAmbient } from '@/composables/useAmbient'
 import { toast } from '@/composables/useToast'
 import { errorText } from '@/i18n/error'
-import { fetchOnlineLyricVariants } from '@/utils/onlineLyricChain'
+import { fetchOnlineLyricVariants, type OnlineLyricVariant } from '@/utils/onlineLyricChain'
 import { lyricPreviewLines, lyricTextKind, researchKeyword, type LyricTextKind } from '@/utils/lyricPreview'
 import type { LyricBundleText } from '@/utils/lrc'
 import type { OnlineSearchError, OnlineSearchResult } from '@/types'
@@ -69,6 +69,8 @@ const selectedVariantKey = ref<string | null>(null)
 const writeToFile = ref(false)
 const writeToFileSupported = ref(false)
 const applying = ref(false)
+/** 打开弹窗时锁定的目标曲目：播放中切歌后弹窗自动关闭，防替换误落到新曲目 */
+const targetTrackId = ref<number | null>(null)
 
 /** 搜索/预览序号：关闭弹窗或连续切换关键词/结果时丢弃过期的异步回包 */
 let searchSeq = 0
@@ -148,15 +150,7 @@ const applyLabel = computed(() =>
     : tr('nowPlaying.researchReplaceCover'),
 )
 
-async function fetchLyricVariants(row: ResearchRow, shouldStop: () => boolean): Promise<LyricVariantView[]> {
-  const variants = await fetchOnlineLyricVariants(
-    row.platform,
-    {
-      builtin: () => api.onlineLyric(row.platform, row.songmid),
-      script: () => online.resolveLyric(row.platform, row.musicInfo),
-    },
-    shouldStop,
-  )
+function toVariantViews(variants: OnlineLyricVariant[]): LyricVariantView[] {
   return variants
     .map((v) => ({
       key: v.source,
@@ -166,6 +160,32 @@ async function fetchLyricVariants(row: ResearchRow, shouldStop: () => boolean): 
       lines: lyricPreviewLines(v.bundle.lyric),
     }))
     .filter((v) => v.lines.length > 0)
+}
+
+function applyVariantViews(views: LyricVariantView[]) {
+  if (!views.length) return
+  lyricVariants.value = views
+  const cur = selectedVariantKey.value
+  selectedVariantKey.value = cur && views.some((v) => v.key === cur) ? cur : views[0].key
+  lyricError.value = false
+  previewLoading.value = false
+}
+
+async function fetchLyricVariants(
+  row: ResearchRow,
+  shouldStop: () => boolean,
+  onUpdate?: (views: LyricVariantView[]) => void,
+): Promise<LyricVariantView[]> {
+  const variants = await fetchOnlineLyricVariants(
+    row.platform,
+    {
+      builtin: () => api.onlineLyric(row.platform, row.songmid),
+      script: () => online.resolveLyric(row.platform, row.musicInfo),
+    },
+    shouldStop,
+    (partial) => onUpdate?.(toVariantViews(partial)),
+  )
+  return toVariantViews(variants)
 }
 
 async function selectRow(row: ResearchRow) {
@@ -190,14 +210,18 @@ async function selectRow(row: ResearchRow) {
   try {
     let views = lyricCache.get(key)
     if (!views) {
-      views = await fetchLyricVariants(row, () => my !== previewSeq)
+      views = await fetchLyricVariants(row, () => my !== previewSeq, (partial) => {
+        if (my === previewSeq) applyVariantViews(partial)
+      })
       if (my !== previewSeq) return
-      lyricCache.set(key, views)
+      if (views.length) lyricCache.set(key, views)
+      else {
+        lyricError.value = true
+        return
+      }
     }
     if (my !== previewSeq) return
-    lyricVariants.value = views
-    selectedVariantKey.value = views[0]?.key ?? null
-    if (!views.length) lyricError.value = true
+    applyVariantViews(views)
   } catch {
     if (my === previewSeq) lyricError.value = true
   } finally {
@@ -252,13 +276,23 @@ async function runSearch() {
 
 async function apply() {
   const row = selectedRow.value
+  const targetId = targetTrackId.value
   if (!canApply.value || !row || applying.value) return
+  if (targetId == null || player.current?.id !== targetId) {
+    toast(tr('nowPlaying.researchTrackChanged'), 'info', 'np-research')
+    emit('close')
+    return
+  }
   applying.value = true
   try {
     const writeFile = writeToFileSupported.value && writeToFile.value
     if (props.mode === 'lyrics') {
       const bundle = selectedVariant.value?.bundle ?? null
       const ok = bundle ? await player.applyLyricChoice(bundle, { writeFile }) : false
+      if (player.current?.id !== targetId) {
+        emit('close')
+        return
+      }
       if (!ok) {
         toast(tr('nowPlaying.researchApplyFailed'), 'error', 'np-research')
         return
@@ -272,6 +306,10 @@ async function apply() {
       const ok = row.albumPic
         ? await player.applyCoverChoice(row.albumPic, token, { writeFile })
         : false
+      if (player.current?.id !== targetId) {
+        emit('close')
+        return
+      }
       if (!ok) {
         toast(tr('nowPlaying.researchApplyFailed'), 'error', 'np-research')
         return
@@ -282,7 +320,7 @@ async function apply() {
     }
     emit('close')
   } catch (err) {
-    toast(errorText(err), 'error', 'np-research')
+    if (player.current?.id === targetId) toast(errorText(err), 'error', 'np-research')
   } finally {
     applying.value = false
   }
@@ -301,10 +339,12 @@ watch(
       searching.value = false
       previewLoading.value = false
       applying.value = false
+      targetTrackId.value = null
       return
     }
     const cur = player.current
     if (!cur) return
+    targetTrackId.value = cur.id
     writeToFile.value = false
     writeToFileSupported.value = false
     if (!isOnlineTrack(cur)) {
@@ -312,7 +352,7 @@ watch(
       void api
         .trackFileWritable(trackId)
         .then((ok) => {
-          if (props.open && player.current?.id === trackId) writeToFileSupported.value = ok
+          if (props.open && targetTrackId.value === trackId) writeToFileSupported.value = ok
         })
         .catch(() => {})
     }
@@ -326,6 +366,18 @@ watch(
     void runSearch()
   },
   { immediate: true },
+)
+
+// 播放中切歌（自然播完自动下一首 / 快捷键等）：关闭弹窗并丢弃旧歌的搜索结果
+watch(
+  () => player.current?.id ?? null,
+  (id) => {
+    if (!props.open || targetTrackId.value == null) return
+    if (id !== targetTrackId.value) {
+      toast(tr('nowPlaying.researchTrackChanged'), 'info', 'np-research')
+      emit('close')
+    }
+  },
 )
 </script>
 
@@ -495,7 +547,7 @@ watch(
         {{ coverUnsupported ? $t('nowPlaying.researchCoverNoAlbum') : $t('nowPlaying.researchApplyHint') }}
       </span>
       <BaseCheckbox
-        v-if="writeToFileSupported"
+        v-if="writeToFileSupported && !coverUnsupported"
         v-model="writeToFile"
         size="sm"
         :label="$t('nowPlaying.researchWriteFile')"

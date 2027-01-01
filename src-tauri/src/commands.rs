@@ -2207,17 +2207,17 @@ fn local_track_file(
         .optional()
         .map_err(|e| e.to_string())?;
     let Some((kind, base, rel)) = row else {
-        return Err(format!("曲目不存在: {track_id}"));
+        return Err(err(codes::TRACK_NOT_FOUND));
     };
     if kind != "local" {
-        return Err("仅本地音频文件支持写入标签".to_string());
+        return Err(err(codes::TAG_NOT_LOCAL));
     }
     let Some(base) = base.filter(|s| !s.trim().is_empty()) else {
-        return Err("本地来源目录不存在".to_string());
+        return Err(err(codes::TAG_LOCAL_DIR_MISSING));
     };
     let path = std::path::PathBuf::from(base).join(rel);
     if !path.is_file() {
-        return Err("音频文件不存在或已被移动".to_string());
+        return Err(err(codes::TAG_FILE_MISSING));
     }
     Ok(path)
 }
@@ -2252,9 +2252,79 @@ pub fn track_file_writable(state: State<'_, AppState>, track_id: i64) -> bool {
     local_track_file(&conn, track_id).is_ok()
 }
 
+/// 歌词覆盖快照：写入文件失败时回滚覆盖表与歌词搜索索引
+struct LyricOverrideSnapshot {
+    override_row: Option<(String, i64)>,
+    index_text: Option<String>,
+}
+
+fn snapshot_lyric_override(
+    conn: &rusqlite::Connection,
+    track_id: i64,
+) -> Result<LyricOverrideSnapshot, String> {
+    let override_row = conn
+        .query_row(
+            "SELECT raw, updated_at FROM lyric_overrides WHERE track_id = ?1",
+            params![track_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let index_text = conn
+        .query_row(
+            "SELECT text FROM lyrics_index WHERE track_id = ?1",
+            params![track_id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    Ok(LyricOverrideSnapshot {
+        override_row,
+        index_text,
+    })
+}
+
+fn restore_lyric_override(
+    conn: &rusqlite::Connection,
+    track_id: i64,
+    snapshot: LyricOverrideSnapshot,
+) {
+    match snapshot.override_row {
+        Some((raw, updated_at)) => {
+            let _ = conn.execute(
+                "INSERT INTO lyric_overrides (track_id, raw, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(track_id) DO UPDATE SET raw = excluded.raw, updated_at = excluded.updated_at",
+                params![track_id, raw, updated_at],
+            );
+        }
+        None => {
+            let _ = conn.execute(
+                "DELETE FROM lyric_overrides WHERE track_id = ?1",
+                params![track_id],
+            );
+        }
+    }
+    match snapshot.index_text {
+        Some(text) => {
+            let _ = conn.execute(
+                "INSERT INTO lyrics_index (track_id, text) VALUES (?1, ?2)
+                 ON CONFLICT(track_id) DO UPDATE SET text = excluded.text",
+                params![track_id, text],
+            );
+        }
+        None => {
+            let _ = conn.execute(
+                "DELETE FROM lyrics_index WHERE track_id = ?1",
+                params![track_id],
+            );
+        }
+    }
+}
+
 /// 保存手动选择的歌词覆盖（播放页重搜歌词确认替换后写入）：优先于外挂/内嵌歌词，
-/// 同时更新歌词搜索索引。`write_file=true` 时先把所选歌词写入本地音频文件标签
-/// （`file_lyric` 为降级后的行级内嵌文本，缺省用 raw）；写入失败则不落库。
+/// 同时更新歌词搜索索引。`write_file=true` 时先保存覆盖并快照旧状态，再写入
+/// 本地音频文件内嵌歌词标签（`file_lyric` 为降级后的行级文本，缺省用 raw）；
+/// 写文件失败会回滚覆盖表与搜索索引，避免出现半完成状态。
 #[tauri::command]
 pub async fn save_lyric_override(
     app: AppHandle,
@@ -2263,32 +2333,47 @@ pub async fn save_lyric_override(
     write_file: Option<bool>,
     file_lyric: Option<String>,
 ) -> Result<(), String> {
-    if write_file.unwrap_or(false) {
-        let embedded = file_lyric
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| raw.clone());
-        let app2 = app.clone();
-        tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
-            let state = app2.state::<crate::state::AppState>();
-            let path = {
-                let conn = state.db.lock().map_err(|e| e.to_string())?;
-                local_track_file(&conn, track_id)?
-            };
-            crate::metadata::write_lyrics(&path, &embedded)?;
+    if !write_file.unwrap_or(false) {
+        let state = app.state::<crate::state::AppState>();
+        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        return crate::lyrics::save_override(&conn, track_id, &raw);
+    }
+    let embedded = file_lyric
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| raw.clone());
+    let app2 = app.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        let state = app2.state::<crate::state::AppState>();
+        let (path, snapshot) = {
             let conn = state.db.lock().map_err(|e| e.to_string())?;
+            let path = local_track_file(&conn, track_id)?;
+            let snapshot = snapshot_lyric_override(&conn, track_id)?;
+            crate::lyrics::save_override(&conn, track_id, &raw)?;
+            (path, snapshot)
+        };
+        if let Err(e) = crate::metadata::write_lyrics(&path, &embedded) {
+            match state.db.lock() {
+                Ok(conn) => restore_lyric_override(&conn, track_id, snapshot),
+                Err(lock_err) => {
+                    log::error!("写文件失败后回滚歌词覆盖失败（DB 锁不可用）: {lock_err}")
+                }
+            }
+            return Err(e);
+        }
+        // 文件与覆盖已写入成功：同步 stat/标志失败只记日志，不再把操作报成失败
+        if let Ok(conn) = state.db.lock() {
             sync_written_file_stat(&conn, track_id, &path);
             let _ = conn.execute(
                 "UPDATE tracks SET has_embedded_lyrics = 1 WHERE id = ?1",
                 params![track_id],
             );
-            Ok(())
-        })
-        .await
-        .map_err(|e| e.to_string())??;
-    }
-    let state = app.state::<crate::state::AppState>();
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
-    crate::lyrics::save_override(&conn, track_id, &raw)
+        } else {
+            log::warn!("歌词已写入文件，但同步曲目状态失败（DB 锁不可用）: track {track_id}");
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// 重新搜索/提取专辑封面（播放页手动操作）：清掉已缓存封面与「确认无封面」哨兵，
@@ -2300,8 +2385,10 @@ pub async fn refresh_cover(app: AppHandle, album_id: i64) -> Result<bool, String
         let state = app.state::<crate::state::AppState>();
         let jpg = state.covers_dir.join(format!("{album_id}.jpg"));
         let none = state.covers_dir.join(format!("{album_id}.none"));
+        let manual = crate::covers::manual_cover_path(&state.covers_dir, album_id);
         let _ = std::fs::remove_file(&jpg);
         let _ = std::fs::remove_file(&none);
+        let _ = std::fs::remove_file(&manual);
         if let Ok(conn) = state.db.lock() {
             let _ = conn.execute("UPDATE albums SET has_cover = 0 WHERE id = ?1", [album_id]);
         }
@@ -2311,10 +2398,66 @@ pub async fn refresh_cover(app: AppHandle, album_id: i64) -> Result<bool, String
     .map_err(|e| e.to_string())?
 }
 
+/// 手动替换封面的缓存快照：写入文件失败时回滚缓存与 has_cover，避免半完成状态
+struct AlbumCoverSnapshot {
+    jpg: Option<Vec<u8>>,
+    manual: Option<Vec<u8>>,
+    none: bool,
+    has_cover: i64,
+}
+
+fn snapshot_album_cover(
+    covers_dir: &std::path::Path,
+    album_id: i64,
+    has_cover: i64,
+) -> AlbumCoverSnapshot {
+    let jpg = covers_dir.join(format!("{album_id}.jpg"));
+    let none = covers_dir.join(format!("{album_id}.none"));
+    let manual = crate::covers::manual_cover_path(covers_dir, album_id);
+    AlbumCoverSnapshot {
+        jpg: std::fs::read(&jpg).ok(),
+        manual: std::fs::read(&manual).ok(),
+        none: none.is_file(),
+        has_cover,
+    }
+}
+
+fn restore_album_cover_snapshot(
+    conn: &rusqlite::Connection,
+    covers_dir: &std::path::Path,
+    album_id: i64,
+    snapshot: &AlbumCoverSnapshot,
+) {
+    let restore = |path: &std::path::Path, bytes: &Option<Vec<u8>>| match bytes {
+        Some(b) => {
+            let _ = std::fs::write(path, b);
+        }
+        None => {
+            let _ = std::fs::remove_file(path);
+        }
+    };
+    restore(&covers_dir.join(format!("{album_id}.jpg")), &snapshot.jpg);
+    restore(
+        &crate::covers::manual_cover_path(covers_dir, album_id),
+        &snapshot.manual,
+    );
+    let none = covers_dir.join(format!("{album_id}.none"));
+    if snapshot.none {
+        let _ = std::fs::write(&none, b"");
+    } else {
+        let _ = std::fs::remove_file(&none);
+    }
+    let _ = conn.execute(
+        "UPDATE albums SET has_cover = ?1 WHERE id = ?2",
+        params![snapshot.has_cover, album_id],
+    );
+}
+
 /// 用在线搜索结果封面替换专辑封面（播放页重搜封面确认替换后写入）：
-/// 下载远端图片、校验图片格式后按现有规格写入 covers/{album_id}.jpg 并清除无封面哨兵。
-/// `write_file=true` 时先同步把封面写入当前曲目（track_id）的本地音频文件标签，
-/// 写入失败则不更新封面缓存。网络下载与图片解码耗时，必须 spawn_blocking。
+/// 下载远端图片、校验并按缓存规格规范化后写入 covers/{album_id}.jpg 与手动封面副本
+/// （清缓存后可恢复，不会被旧内嵌封面覆盖），并清除无封面哨兵。
+/// `write_file=true` 时把同一规范化封面写入当前曲目（track_id）的本地音频文件标签；
+/// 写文件失败会回滚封面缓存与 has_cover。网络下载与图片解码耗时，必须 spawn_blocking。
 #[tauri::command]
 pub async fn apply_album_cover(
     app: AppHandle,
@@ -2325,22 +2468,34 @@ pub async fn apply_album_cover(
 ) -> Result<bool, String> {
     tauri::async_runtime::spawn_blocking(move || -> Result<bool, String> {
         let state = app.state::<crate::state::AppState>();
-        {
+        let has_cover_before: i64 = {
             let conn = state.db.lock().map_err(|e| e.to_string())?;
-            let exists: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM albums WHERE id = ?1",
-                    [album_id],
-                    |r| r.get(0),
-                )
-                .map_err(|e| e.to_string())?;
-            if exists == 0 {
-                return Err(format!("专辑不存在: {album_id}"));
-            }
-        }
+            conn.query_row(
+                "SELECT has_cover FROM albums WHERE id = ?1",
+                [album_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| err(codes::TAG_ALBUM_NOT_FOUND))?
+        };
         let write_target = if write_file.unwrap_or(false) {
-            let tid = track_id.ok_or_else(|| "缺少当前曲目信息，无法写入文件".to_string())?;
+            let tid = track_id.ok_or_else(|| err(codes::TAG_MISSING_TRACK))?;
             let conn = state.db.lock().map_err(|e| e.to_string())?;
+            let album_of: Option<Option<i64>> = conn
+                .query_row(
+                    "SELECT album_id FROM tracks WHERE id = ?1",
+                    params![tid],
+                    |r| r.get::<_, Option<i64>>(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            let Some(album_of) = album_of else {
+                return Err(err(codes::TRACK_NOT_FOUND));
+            };
+            if album_of != Some(album_id) {
+                return Err(err(codes::TAG_TRACK_ALBUM_MISMATCH));
+            }
             Some((tid, local_track_file(&conn, tid)?))
         } else {
             None
@@ -2351,18 +2506,50 @@ pub async fn apply_album_cover(
             || (bytes.len() > 6 && bytes.starts_with(b"GIF8"))
             || (bytes.len() > 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP");
         if !is_image {
-            return Err("下载内容不是有效图片".to_string());
+            return Err(err(codes::TAG_INVALID_IMAGE));
+        }
+        // 规范化一次：缓存、手动副本、音频内嵌共用同一规格（1024 JPEG），避免大图撑大音频文件
+        let normalized = crate::covers::normalize_cover(&bytes)
+            .map_err(|e| err1(codes::TAG_CACHE_UPDATE_FAILED, "error", e))?;
+        let snapshot = snapshot_album_cover(&state.covers_dir, album_id, has_cover_before);
+        let cache_update = (|| -> Result<(), String> {
+            crate::covers::save_cover_normalized(&state.covers_dir, album_id, &normalized)?;
+            crate::covers::save_manual_cover(&state.covers_dir, album_id, &normalized)?;
+            let _ = std::fs::remove_file(state.covers_dir.join(format!("{album_id}.none")));
+            let conn = state.db.lock().map_err(|e| e.to_string())?;
+            conn.execute("UPDATE albums SET has_cover = 1 WHERE id = ?1", [album_id])
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        })();
+        if let Err(e) = cache_update {
+            match state.db.lock() {
+                Ok(conn) => {
+                    restore_album_cover_snapshot(&conn, &state.covers_dir, album_id, &snapshot)
+                }
+                Err(lock_err) => {
+                    log::error!("封面缓存更新失败后回滚失败（DB 锁不可用）: {lock_err}")
+                }
+            }
+            return Err(err1(codes::TAG_CACHE_UPDATE_FAILED, "error", e));
         }
         if let Some((tid, path)) = &write_target {
-            crate::metadata::write_cover(path, &bytes)?;
-            let conn = state.db.lock().map_err(|e| e.to_string())?;
-            sync_written_file_stat(&conn, *tid, path);
+            if let Err(e) = crate::metadata::write_cover(path, &normalized) {
+                match state.db.lock() {
+                    Ok(conn) => {
+                        restore_album_cover_snapshot(&conn, &state.covers_dir, album_id, &snapshot)
+                    }
+                    Err(lock_err) => {
+                        log::error!("封面写文件失败后回滚缓存失败（DB 锁不可用）: {lock_err}")
+                    }
+                }
+                return Err(e);
+            }
+            if let Ok(conn) = state.db.lock() {
+                sync_written_file_stat(&conn, *tid, path);
+            } else {
+                log::warn!("封面已写入文件，但同步曲目状态失败（DB 锁不可用）: track {tid}");
+            }
         }
-        crate::covers::save_cover(&state.covers_dir, album_id, &bytes)?;
-        let _ = std::fs::remove_file(state.covers_dir.join(format!("{album_id}.none")));
-        let conn = state.db.lock().map_err(|e| e.to_string())?;
-        conn.execute("UPDATE albums SET has_cover = 1 WHERE id = ?1", [album_id])
-            .map_err(|e| e.to_string())?;
         Ok(true)
     })
     .await

@@ -108,6 +108,36 @@ pub mod codes {
     /// 文件中没有可解码的音频数据
     #[cfg(target_os = "macos")]
     pub const TRANSCODE_NO_DECODABLE: &str = "transcode.noDecodableAudio";
+
+    // ---- 本地音频文件标签写入 ----
+    /// 仅本地音频文件支持写入标签
+    pub const TAG_NOT_LOCAL: &str = "tag.notLocal";
+    /// 本地来源目录不存在
+    pub const TAG_LOCAL_DIR_MISSING: &str = "tag.localDirMissing";
+    /// 音频文件不存在或已被移动
+    pub const TAG_FILE_MISSING: &str = "tag.fileMissing";
+    /// 专辑不存在（写封面时校验）
+    pub const TAG_ALBUM_NOT_FOUND: &str = "tag.albumNotFound";
+    /// 缺少当前曲目信息，无法写入文件
+    pub const TAG_MISSING_TRACK: &str = "tag.missingTrack";
+    /// 曲目不属于当前专辑，无法写入封面
+    pub const TAG_TRACK_ALBUM_MISMATCH: &str = "tag.trackAlbumMismatch";
+    /// 下载内容不是有效图片
+    pub const TAG_INVALID_IMAGE: &str = "tag.invalidImage";
+    /// 歌词内容为空
+    pub const TAG_EMPTY_LYRIC: &str = "tag.emptyLyric";
+    /// 打开音频文件失败：{error}
+    pub const TAG_OPEN_FAILED: &str = "tag.openFailed";
+    /// 解析音频格式失败：{error}
+    pub const TAG_PARSE_FAILED: &str = "tag.parseFailed";
+    /// 当前音频格式不支持写入标签
+    pub const TAG_UNSUPPORTED: &str = "tag.unsupported";
+    /// 当前音频格式不支持写入内嵌歌词
+    pub const TAG_UNSUPPORTED_LYRIC: &str = "tag.unsupportedLyric";
+    /// 写回文件失败：{error}
+    pub const TAG_WRITE_FAILED: &str = "tag.writeFailed";
+    /// 更新专辑封面失败：{error}
+    pub const TAG_CACHE_UPDATE_FAILED: &str = "tag.cacheUpdateFailed";
 }
 
 /// 信封前缀：前端据此识别「可翻译错误」。其余字符串一律原样显示。
@@ -167,6 +197,15 @@ pub fn http_status_text(code: u16) -> String {
         429 => "请求过于频繁（HTTP 429）".to_string(),
         500..=599 => format!("服务暂时不可用（HTTP {code}）"),
         _ => format!("服务返回异常（HTTP {code}）"),
+    }
+}
+
+/// 日志用 reqwest 错误摘要：去掉 Display 末尾的 `for url (…)`（调用方另行记录脱敏 URL）
+pub fn reqwest_error_for_log(e: &reqwest::Error) -> String {
+    let raw = e.to_string();
+    match raw.find(" for url (") {
+        Some(idx) => raw[..idx].to_string(),
+        None => raw,
     }
 }
 

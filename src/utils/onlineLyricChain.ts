@@ -18,6 +18,7 @@ export interface OnlineLyricVariant {
 /**
  * 重搜歌词弹窗专用：同时拉取平台内置接口与音源脚本两路候选，逐字/逐行都保留。
  * - 平台偏好顺序与 fetchPreferredOnlineLyric 一致：kg/tx 内置优先，其余脚本优先；
+ * - 任一路返回即通过 onUpdate 通知（慢脚本不阻塞内置结果先展示）；
  * - 任一路失败静默忽略，两路内容完全相同时去重；
  * - 主歌词缺翻译/罗马音时用另一路补齐。
  */
@@ -25,59 +26,80 @@ export async function fetchOnlineLyricVariants(
   platform: string,
   fetchers: OnlineLyricFetchers,
   shouldStop: () => boolean = () => false,
+  onUpdate?: (variants: OnlineLyricVariant[]) => void,
 ): Promise<OnlineLyricVariant[]> {
   if (shouldStop()) return []
-  const [b, s] = await Promise.all([
+  let builtin: LyricBundleText | null = null
+  let scriptRaw: { lyric?: unknown; tlyric?: unknown; rlyric?: unknown } | null = null
+
+  const build = (): OnlineLyricVariant[] => {
+    const builtinLyric = nonEmpty(builtin?.lyric)
+    const scriptLyric = nonEmpty(scriptRaw?.lyric)
+    const builtinVariant: OnlineLyricVariant | null = builtinLyric
+      ? {
+          source: 'builtin',
+          bundle: {
+            lyric: builtinLyric,
+            trans: nonEmpty(builtin?.trans),
+            roma: nonEmpty(builtin?.roma),
+          },
+        }
+      : null
+    const scriptVariant: OnlineLyricVariant | null = scriptLyric
+      ? {
+          source: 'script',
+          bundle: fillMissingLyricSubs(
+            {
+              lyric: scriptLyric,
+              trans: nonEmpty(scriptRaw?.tlyric),
+              roma: nonEmpty(scriptRaw?.rlyric),
+            },
+            builtin ? { trans: nonEmpty(builtin.trans), roma: nonEmpty(builtin.roma) } : null,
+          ),
+        }
+      : null
+    const ordered: OnlineLyricVariant[] = []
+    if (platform === 'kg' || platform === 'tx') {
+      if (builtinVariant) ordered.push(builtinVariant)
+      if (scriptVariant) ordered.push(scriptVariant)
+    } else {
+      if (scriptVariant) ordered.push(scriptVariant)
+      if (builtinVariant) ordered.push(builtinVariant)
+    }
+    if (ordered.length === 2) {
+      const [a, c] = ordered
+      const same =
+        (a.bundle.lyric ?? '').trim() === (c.bundle.lyric ?? '').trim() &&
+        (a.bundle.trans ?? '').trim() === (c.bundle.trans ?? '').trim() &&
+        (a.bundle.roma ?? '').trim() === (c.bundle.roma ?? '').trim()
+      if (same) ordered.length = 1
+    }
+    return ordered
+  }
+
+  const notify = () => {
+    if (shouldStop()) return
+    onUpdate?.(build())
+  }
+
+  await Promise.all([
     Promise.resolve()
       .then(() => fetchers.builtin())
-      .catch(() => null),
+      .catch(() => null)
+      .then((r) => {
+        builtin = r ?? null
+        notify()
+      }),
     Promise.resolve()
       .then(() => fetchers.script())
-      .catch(() => null),
+      .catch(() => null)
+      .then((r) => {
+        scriptRaw = r ?? null
+        notify()
+      }),
   ])
   if (shouldStop()) return []
-  const builtinLyric = nonEmpty(b?.lyric)
-  const scriptLyric = nonEmpty(s?.lyric)
-  const builtin: OnlineLyricVariant | null = builtinLyric
-    ? {
-        source: 'builtin',
-        bundle: {
-          lyric: builtinLyric,
-          trans: nonEmpty(b?.trans),
-          roma: nonEmpty(b?.roma),
-        },
-      }
-    : null
-  const script: OnlineLyricVariant | null = scriptLyric
-    ? {
-        source: 'script',
-        bundle: fillMissingLyricSubs(
-          {
-            lyric: scriptLyric,
-            trans: nonEmpty(s?.tlyric),
-            roma: nonEmpty(s?.rlyric),
-          },
-          b ? { trans: nonEmpty(b.trans), roma: nonEmpty(b.roma) } : null,
-        ),
-      }
-    : null
-  const ordered: OnlineLyricVariant[] = []
-  if (platform === 'kg' || platform === 'tx') {
-    if (builtin) ordered.push(builtin)
-    if (script) ordered.push(script)
-  } else {
-    if (script) ordered.push(script)
-    if (builtin) ordered.push(builtin)
-  }
-  if (ordered.length === 2) {
-    const [a, c] = ordered
-    const same =
-      (a.bundle.lyric ?? '').trim() === (c.bundle.lyric ?? '').trim() &&
-      (a.bundle.trans ?? '').trim() === (c.bundle.trans ?? '').trim() &&
-      (a.bundle.roma ?? '').trim() === (c.bundle.roma ?? '').trim()
-    if (same) ordered.length = 1
-  }
-  return ordered
+  return build()
 }
 
 /**

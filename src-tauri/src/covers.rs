@@ -54,9 +54,14 @@ fn ensure_cover_inner<R: Runtime>(
     let state = app.state::<AppState>();
     let jpg = state.covers_dir.join(format!("{album_id}.jpg"));
     let none = state.covers_dir.join(format!("{album_id}.none"));
+    let manual = manual_cover_path(&state.covers_dir, album_id);
     if jpg.is_file() {
         crate::diagnostics::COVER_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
         return Ok(Some(jpg));
+    }
+    if let Some(p) = manual_cover_hit(&jpg, &manual) {
+        crate::diagnostics::COVER_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+        return Ok(Some(p));
     }
     if none.is_file() {
         crate::diagnostics::COVER_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
@@ -69,6 +74,10 @@ fn ensure_cover_inner<R: Runtime>(
     if jpg.is_file() {
         crate::diagnostics::COVER_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
         return Ok(Some(jpg));
+    }
+    if let Some(p) = manual_cover_hit(&jpg, &manual) {
+        crate::diagnostics::COVER_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+        return Ok(Some(p));
     }
     if none.is_file() {
         crate::diagnostics::COVER_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
@@ -268,7 +277,23 @@ fn find_sibling_cover(track_path: &Path) -> Option<Vec<u8>> {
     None
 }
 
-/// 删除专辑的封面缓存文件（专辑被删除或其曲目重新解析时调用）。
+/// 手动替换封面在缓存目录中的副本路径（清缓存后靠它恢复，防止回退到旧内嵌封面）
+pub(crate) fn manual_cover_path(covers_dir: &Path, album_id: i64) -> PathBuf {
+    covers_dir.join(format!("{album_id}.manual.jpg"))
+}
+
+fn manual_cover_hit(jpg: &Path, manual: &Path) -> Option<PathBuf> {
+    if !manual.is_file() {
+        return None;
+    }
+    if std::fs::copy(manual, jpg).is_ok() {
+        Some(jpg.to_path_buf())
+    } else {
+        Some(manual.to_path_buf())
+    }
+}
+
+/// 删除专辑的封面缓存文件（专辑被删除/合并且曲目迁移时调用）。
 ///
 /// 必须与 `DELETE FROM albums` 配对执行：SQLite 会复用已删除专辑的 rowid，
 /// 若残留 `{id}.jpg` / `{id}.none`，新专辑会直接命中旧封面，表现为「歌和封面对不上」。
@@ -276,13 +301,21 @@ pub fn purge(covers_dir: &Path, album_ids: &[i64]) {
     for id in album_ids {
         let _ = std::fs::remove_file(covers_dir.join(format!("{id}.jpg")));
         let _ = std::fs::remove_file(covers_dir.join(format!("{id}.none")));
+        let _ = std::fs::remove_file(manual_cover_path(covers_dir, *id));
+    }
+}
+
+/// 曲目重新解析后的缓存失效：只清普通缓存，保留手动封面副本（手动选择的封面优先）
+pub fn purge_cache(covers_dir: &Path, album_ids: &[i64]) {
+    for id in album_ids {
+        let _ = std::fs::remove_file(covers_dir.join(format!("{id}.jpg")));
+        let _ = std::fs::remove_file(covers_dir.join(format!("{id}.none")));
     }
 }
 
 /// 降采样到 MAX_DIM 存为 JPEG（q90）；不超过上限的图不放大（放大只会更糊）；
-/// 解码失败则原样保存
-pub(crate) fn save_cover(covers_dir: &Path, album_id: i64, bytes: &[u8]) -> Result<(), String> {
-    let out = covers_dir.join(format!("{album_id}.jpg"));
+/// 解码失败则原样保存。返回实际写入字节（供标签嵌入/手动副本复用同一规格）。
+pub(crate) fn normalize_cover(bytes: &[u8]) -> Result<Vec<u8>, String> {
     match image::load_from_memory(bytes) {
         Ok(img) => {
             let img = if img.width() > MAX_DIM || img.height() > MAX_DIM {
@@ -290,13 +323,39 @@ pub(crate) fn save_cover(covers_dir: &Path, album_id: i64, bytes: &[u8]) -> Resu
             } else {
                 img
             };
-            let mut file = std::fs::File::create(&out).map_err(|e| e.to_string())?;
-            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut file, 90)
+            let mut out = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90)
                 .encode_image(&img)
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string())?;
+            Ok(out)
         }
-        Err(_) => std::fs::write(&out, bytes).map_err(|e| e.to_string()),
+        Err(_) => Ok(bytes.to_vec()),
     }
+}
+
+/// 写入已规范化的封面缓存（{album_id}.jpg）
+pub(crate) fn save_cover_normalized(
+    covers_dir: &Path,
+    album_id: i64,
+    normalized: &[u8],
+) -> Result<(), String> {
+    std::fs::write(covers_dir.join(format!("{album_id}.jpg")), normalized)
+        .map_err(|e| e.to_string())
+}
+
+/// 保存手动替换封面的长期副本（清缓存后恢复用）
+pub(crate) fn save_manual_cover(
+    covers_dir: &Path,
+    album_id: i64,
+    normalized: &[u8],
+) -> Result<(), String> {
+    std::fs::write(manual_cover_path(covers_dir, album_id), normalized).map_err(|e| e.to_string())
+}
+
+/// 降采样到 MAX_DIM 存为 JPEG（q90）；不超过上限的图不放大；解码失败则原样保存
+pub(crate) fn save_cover(covers_dir: &Path, album_id: i64, bytes: &[u8]) -> Result<(), String> {
+    let normalized = normalize_cover(bytes)?;
+    save_cover_normalized(covers_dir, album_id, &normalized)
 }
 
 /// 清空所有已缓存的封面图（只删 `.jpg`，保留 `.none` 哨兵与占位图）：
@@ -387,6 +446,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn manual_cover_survives_cache_purge_until_album_purge() {
+        let dir = tmp_dir("manual");
+        save_manual_cover(&dir, 7, b"manual-cover").unwrap();
+        let jpg = dir.join("7.jpg");
+        purge_cache(&dir, &[7]);
+        let manual = manual_cover_path(&dir, 7);
+        assert!(manual.is_file(), "缓存失效不应删除手动封面副本");
+        let restored = manual_cover_hit(&jpg, &manual).unwrap();
+        assert_eq!(restored, jpg);
+        assert_eq!(std::fs::read(&restored).unwrap(), b"manual-cover");
+        purge(&dir, &[7]);
+        assert!(!manual.is_file(), "专辑删除时应连手动封面副本一并清理");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

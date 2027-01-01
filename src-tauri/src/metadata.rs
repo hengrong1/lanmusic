@@ -6,6 +6,8 @@ use lofty::tag::{ItemKey, ItemValue, Tag};
 use std::io::Cursor;
 use std::path::Path;
 
+use crate::error::{codes, err, err1};
+
 #[derive(Debug, Default)]
 pub struct TrackMeta {
     pub title: Option<String>,
@@ -183,9 +185,9 @@ fn edit_tag(
         .read(true)
         .write(true)
         .open(path)
-        .map_err(|e| format!("打开音频文件失败: {e}"))?;
+        .map_err(|e| err1(codes::TAG_OPEN_FAILED, "error", e))?;
     let mut bound = BoundTaggedFile::read_from(file, ParseOptions::new())
-        .map_err(|e| format!("解析音频格式失败: {e}"))?;
+        .map_err(|e| err1(codes::TAG_PARSE_FAILED, "error", e))?;
     if bound.primary_tag_mut().is_none() && bound.first_tag_mut().is_none() {
         bound.insert_tag(Tag::new(bound.file_type().primary_tag_type()));
     }
@@ -193,18 +195,18 @@ fn edit_tag(
         Some(t) => t,
         None => bound
             .first_tag_mut()
-            .ok_or_else(|| "当前音频格式不支持写入标签".to_string())?,
+            .ok_or_else(|| err(codes::TAG_UNSUPPORTED))?,
     };
     edit(tag)?;
     bound
         .save(WriteOptions::default())
-        .map_err(|e| format!("写回文件失败: {e}"))
+        .map_err(|e| err1(codes::TAG_WRITE_FAILED, "error", e))
 }
 
 /// 把封面图写入音频文件标签（替换原正面封面，保留其它标签）
 pub fn write_cover(path: &Path, bytes: &[u8]) -> Result<(), String> {
     use lofty::picture::{Picture, PictureType};
-    let mime = sniff_image_mime(bytes).ok_or_else(|| "下载内容不是有效图片".to_string())?;
+    let mime = sniff_image_mime(bytes).ok_or_else(|| err(codes::TAG_INVALID_IMAGE))?;
     edit_tag(path, |tag| {
         tag.remove_picture_type(PictureType::CoverFront);
         let pic = Picture::unchecked(bytes.to_vec())
@@ -220,7 +222,7 @@ pub fn write_cover(path: &Path, bytes: &[u8]) -> Result<(), String> {
 pub fn write_lyrics(path: &Path, lyric: &str) -> Result<(), String> {
     use lofty::tag::{ItemKey, ItemValue, TagItem, TagType};
     if lyric.trim().is_empty() {
-        return Err("歌词内容为空".to_string());
+        return Err(err(codes::TAG_EMPTY_LYRIC));
     }
     edit_tag(path, |tag| {
         tag.remove_key(ItemKey::Lyrics);
@@ -231,7 +233,7 @@ pub fn write_lyrics(path: &Path, lyric: &str) -> Result<(), String> {
             ItemKey::Lyrics
         };
         if !tag.insert(TagItem::new(key, ItemValue::Text(lyric.to_string()))) {
-            return Err("当前音频格式不支持写入内嵌歌词".to_string());
+            return Err(err(codes::TAG_UNSUPPORTED_LYRIC));
         }
         Ok(())
     })
@@ -292,7 +294,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("track.mp3");
         std::fs::write(&path, minimal_mp3()).unwrap();
-        assert!(write_cover(&path, b"not an image").is_err());
+        let err = write_cover(&path, b"not an image").unwrap_err();
+        assert!(err.starts_with("LMERR:"), "用户可见错误应走错误码信封: {err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

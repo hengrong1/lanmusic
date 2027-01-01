@@ -182,6 +182,28 @@ test('fetchOnlineLyricVariants returns word and line candidates in platform pref
     script: async () => ({ lyric: '[00:00]一样' }),
   })
   assert.equal(same.length, 1, '两路内容完全相同时去重')
+
+  // 内置先返回时立即通知，不被慢脚本阻塞
+  let releaseScript!: (v: { lyric: string }) => void
+  const scriptPromise = new Promise<{ lyric: string }>((resolve) => {
+    releaseScript = resolve
+  })
+  const updates: string[][] = []
+  const pending = fetchOnlineLyricVariants(
+    'kg',
+    {
+      builtin: async () => ({ lyric: '[0:00.000]你[0:00.500]好[0:02.000]\n', trans: null, roma: null }),
+      script: () => scriptPromise,
+    },
+    () => false,
+    (variants) => updates.push(variants.map((v) => v.source)),
+  )
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.deepEqual(updates, [['builtin']])
+  releaseScript({ lyric: '[00:00]你好' })
+  const final = await pending
+  assert.deepEqual(updates, [['builtin'], ['builtin', 'script']])
+  assert.deepEqual(final.map((v) => v.source), ['builtin', 'script'])
 })
 
 test('lyricTextKind classifies word, line and plain text', () => {

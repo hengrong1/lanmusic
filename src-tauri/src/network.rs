@@ -107,8 +107,9 @@ pub mod webdav {
             .send()
             .map_err(|e| {
                 log::warn!(
-                    "WebDAV PROPFIND 失败 {}: {e}",
-                    crate::online::redact_url_for_log(dir.as_str())
+                    "WebDAV PROPFIND 失败 {}: {}",
+                    crate::online::redact_url_for_log(dir.as_str()),
+                    crate::error::reqwest_error_for_log(&e)
                 );
                 crate::error::err1(
                     crate::error::codes::WEBDAV_PROPFIND_FAILED,
@@ -301,8 +302,9 @@ pub mod webdav {
         let resp = req.send().map_err(|e| {
             crate::diagnostics::webdav_done(false, started.elapsed().as_millis() as u64);
             log::warn!(
-                "WebDAV 下载失败 {}: {e}",
-                crate::online::redact_url_for_log(url.as_str())
+                "WebDAV 下载失败 {}: {}",
+                crate::online::redact_url_for_log(url.as_str()),
+                crate::error::reqwest_error_for_log(&e)
             );
             crate::error::err1(
                 crate::error::codes::DOWNLOAD_FAILED,
@@ -332,8 +334,9 @@ pub mod webdav {
         let resp = req.send().map_err(|e| {
             crate::diagnostics::webdav_done(false, started.elapsed().as_millis() as u64);
             log::warn!(
-                "WebDAV 歌词下载失败 {}: {e}",
-                crate::online::redact_url_for_log(url.as_str())
+                "WebDAV 歌词下载失败 {}: {}",
+                crate::online::redact_url_for_log(url.as_str()),
+                crate::error::reqwest_error_for_log(&e)
             );
             crate::error::err1(
                 crate::error::codes::LYRICS_DOWNLOAD_FAILED,

@@ -720,7 +720,11 @@ fn run_search(
 
 /// 搜索请求失败：日志保留完整原因（URL 脱敏），返回给界面只给简短原因
 fn search_http_error(label: &str, url: &str, e: &reqwest::Error) -> String {
-    log::warn!("[搜索] {label}请求失败 {}: {e}", redact_url_for_log(url));
+    log::warn!(
+        "[搜索] {label}请求失败 {}: {}",
+        redact_url_for_log(url),
+        crate::error::reqwest_error_for_log(e)
+    );
     if e.is_decode() {
         "搜索响应格式异常".to_string()
     } else {
@@ -730,7 +734,11 @@ fn search_http_error(label: &str, url: &str, e: &reqwest::Error) -> String {
 
 /// 其他在线网络请求失败：日志保留完整原因（URL 脱敏），返回简短原因
 fn online_http_error(label: &str, url: &str, e: &reqwest::Error) -> String {
-    log::warn!("[在线] {label}失败 {}: {e}", redact_url_for_log(url));
+    log::warn!(
+        "[在线] {label}失败 {}: {}",
+        redact_url_for_log(url),
+        crate::error::reqwest_error_for_log(e)
+    );
     crate::error::http_error_text(e)
 }
 
@@ -1216,9 +1224,10 @@ pub fn bridge_http(req: ProxyHttpRequest) -> Result<ProxyHttpResponse, String> {
     r = r.timeout(timeout);
     let resp = r.send().map_err(|e| {
         log::warn!(
-            "[音源桥] {} {} 请求失败: {e}",
+            "[音源桥] {} {} 请求失败: {}",
             req.method,
-            redact_url_for_log(&req.url)
+            redact_url_for_log(&req.url),
+            crate::error::reqwest_error_for_log(&e)
         );
         format!("请求失败：{}", crate::error::http_error_text(&e))
     })?;

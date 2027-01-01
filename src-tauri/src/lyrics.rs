@@ -167,8 +167,9 @@ pub fn read_override(conn: &Connection, track_id: i64) -> Result<Option<String>,
 
 /// 保存手动选择的歌词覆盖，并同步歌词搜索索引，使覆盖内容可被歌词搜索命中
 pub fn save_override(conn: &Connection, track_id: i64, raw: &str) -> Result<(), String> {
+    use crate::error::{codes, err};
     if raw.trim().is_empty() {
-        return Err("歌词内容为空".to_string());
+        return Err(err(codes::TAG_EMPTY_LYRIC));
     }
     let exists: i64 = conn
         .query_row(
@@ -178,25 +179,27 @@ pub fn save_override(conn: &Connection, track_id: i64, raw: &str) -> Result<(), 
         )
         .map_err(|e| e.to_string())?;
     if exists == 0 {
-        return Err(format!("曲目不存在: {track_id}"));
+        return Err(err(codes::TRACK_NOT_FOUND));
     }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
-    conn.execute(
+    // 覆盖表与搜索索引必须一起成功/失败（避免只改其一导致搜索与展示不一致）
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    tx.execute(
         "INSERT INTO lyric_overrides (track_id, raw, updated_at) VALUES (?1, ?2, ?3)
          ON CONFLICT(track_id) DO UPDATE SET raw = excluded.raw, updated_at = excluded.updated_at",
         params![track_id, raw, now],
     )
     .map_err(|e| e.to_string())?;
-    conn.execute(
+    tx.execute(
         "INSERT INTO lyrics_index (track_id, text) VALUES (?1, ?2)
          ON CONFLICT(track_id) DO UPDATE SET text = excluded.text",
         params![track_id, raw],
     )
     .map_err(|e| e.to_string())?;
-    Ok(())
+    tx.commit().map_err(|e| e.to_string())
 }
 
 fn fetch_inner(app: &AppHandle, track_id: i64) -> Result<Option<String>, String> {

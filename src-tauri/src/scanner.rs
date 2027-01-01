@@ -1027,7 +1027,7 @@ fn write_batch(
         // 作废其专辑的缓存，待下次展示时重新提取；新插入行 → 若专辑此前被判定"无封面"
         // （{id}.none 哨兵），解除哨兵以便用新文件重试
         if existing.contains_key(&row.rel) {
-            crate::covers::purge(covers_dir, &[album_id]);
+            crate::covers::purge_cache(covers_dir, &[album_id]);
         } else if covers_dir.join(format!("{album_id}.none")).is_file() {
             let _ = std::fs::remove_file(covers_dir.join(format!("{album_id}.none")));
         }
